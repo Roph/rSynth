@@ -1,0 +1,9 @@
+# Ignore everything at the root by default
+/*
+
+# Only allow these files and folders
+!.gitignore
+!Cargo.toml
+!build.rs
+!src/
+!assets/

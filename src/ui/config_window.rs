@@ -1,0 +1,1037 @@
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, Vec2};
+
+use crate::config::*;
+use crate::midi_engine::{AudioCmd, MidiOutCmd};
+use crate::RophSynthApp;
+
+impl RophSynthApp {
+    // ========================================================================
+    // DEBUG LOG, CONFIG & ABOUT, RECOVERY & EXIT GUARD POPUPS
+    // ========================================================================
+    pub(crate) fn render_modal_popups(&mut self, ctx: &egui::Context) {
+        // DEBUG LOG CONSOLE WINDOW
+        if self.shared.debug.is_enabled() && self.show_debug_window {
+            let mut open = true;
+            egui::Window::new("rSynth Debug Log (rSynth Debug.log)")
+                .open(&mut open)
+                .default_width(680.0)
+                .default_height(260.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Clear Log").clicked() {
+                            self.shared.debug.clear();
+                        }
+                        if ui.button("Copy All").clicked() {
+                            let txt = self.shared.debug.snapshot_lines().join("\n");
+                            ctx.copy_text(txt);
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Logs MIDI Note-On, zone-safe velocity scaling, SF2 attenuation, and render peaks.",
+                            )
+                            .size(11.0)
+                            .color(Color32::from_rgb(170, 180, 195)),
+                        );
+                    });
+                    ui.separator();
+                    let lines = self.shared.debug.snapshot_lines();
+                    egui::ScrollArea::vertical()
+                        .id_salt("debug_log_scroll")
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.label(
+                                    egui::RichText::new(line)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(165, 235, 195)),
+                                );
+                            }
+                        });
+                });
+            if !open {
+                self.show_debug_window = false;
+            }
+        }
+
+        // UNIFIED CONFIG & ABOUT WINDOW
+        if self.show_config_window {
+            let mut open = true;
+            let logo_tex = self
+                .about_logo_texture
+                .get_or_insert_with(|| {
+                    let (rgba, w, h) = load_embedded_logo_rgba();
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba,
+                    );
+                    ctx.load_texture(
+                        "rophsynth_about_logo",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .clone();
+
+            egui::Window::new("rSynth Settings & About")
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let mut config_dirty = false;
+
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(475.0);
+                            ui.set_min_height(355.0);
+
+                            // Settings Category Tabs: General | Audio | Display
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (tab, title) in [
+                                    (ConfigTab::General, "General"),
+                                    (ConfigTab::Audio, "Audio"),
+                                    (ConfigTab::Display, "Display"),
+                                ] {
+                                    let sel = self.active_config_tab == tab;
+                                    if ui
+                                        .add_sized(
+                                            [88.0, 24.0],
+                                            egui::Button::new(
+                                                egui::RichText::new(title)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(if sel {
+                                                Color32::from_rgb(36, 118, 178)
+                                            } else {
+                                                Color32::from_rgb(56, 60, 70)
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.active_config_tab = tab;
+                                    }
+                                }
+                            });
+
+                            ui.separator();
+
+                            match self.active_config_tab {
+                                ConfigTab::General => {
+                                    ui.heading("Default Directories");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Leave blank to auto-remember the first folder you use; set a path to lock it.",
+                                        )
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(165, 175, 190)),
+                                    );
+                                    ui.add_space(4.0);
+
+                                    let mut pending_dir_browse: Option<ConfigDirTarget> = None;
+                                    let mut render_dir_row =
+                                        |ui: &mut egui::Ui,
+                                         label: &str,
+                                         slot: &mut Option<String>,
+                                         target: ConfigDirTarget| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([108.0, 20.0], egui::Label::new(label));
+                                                let mut buf = slot.clone().unwrap_or_default();
+                                                let edit = ui.add_sized(
+                                                    [245.0, 20.0],
+                                                    egui::TextEdit::singleline(&mut buf)
+                                                        .hint_text("Auto (unset)"),
+                                                );
+                                                if edit.changed() {
+                                                    let trimmed = buf.trim().to_string();
+                                                    *slot = if trimmed.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(trimmed)
+                                                    };
+                                                    config_dirty = true;
+                                                }
+                                                if ui.button("Browse...").clicked() {
+                                                    pending_dir_browse = Some(target);
+                                                }
+                                                if ui.button("Clear").clicked() {
+                                                    *slot = None;
+                                                    config_dirty = true;
+                                                }
+                                            });
+                                        };
+
+                                    render_dir_row(
+                                        ui,
+                                        "SoundFonts (.sf2):",
+                                        &mut self.config.last_sf2_dir,
+                                        ConfigDirTarget::Sf2,
+                                    );
+                                    render_dir_row(
+                                        ui,
+                                        "MIDI Files (.mid):",
+                                        &mut self.config.last_midi_dir,
+                                        ConfigDirTarget::Midi,
+                                    );
+                                    render_dir_row(
+                                        ui,
+                                        "VST2 Plugins:",
+                                        &mut self.config.last_vst_dir,
+                                        ConfigDirTarget::Vst,
+                                    );
+                                    render_dir_row(
+                                        ui,
+                                        "Saved FX Presets:",
+                                        &mut self.config.last_fx_dir,
+                                        ConfigDirTarget::Fx,
+                                    );
+                                    render_dir_row(
+                                        ui,
+                                        "Sessions:",
+                                        &mut self.config.last_session_dir,
+                                        ConfigDirTarget::Session,
+                                    );
+                                    render_dir_row(
+                                        ui,
+                                        "WAV Recordings:",
+                                        &mut self.config.last_rec_dir,
+                                        ConfigDirTarget::Rec,
+                                    );
+
+                                    if let Some(target) = pending_dir_browse {
+                                        self.pending_file_dialog =
+                                            Some(PendingFileDialog::BrowseConfigDir { target });
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+
+                                    ui.heading("Recovery");
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut self.config.autosave_enabled,
+                                                "Auto-save session every",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.last_autosave_tick = Instant::now();
+                                            if self.config.autosave_enabled
+                                                && self.config.autosave_minutes > 0
+                                            {
+                                                self.write_autosave_file(true);
+                                            } else {
+                                                self.clear_autosave_dirty_flag();
+                                            }
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                self.config.autosave_enabled,
+                                                egui::DragValue::new(
+                                                    &mut self.config.autosave_minutes,
+                                                )
+                                                .range(1..=120)
+                                                .suffix(" min"),
+                                            )
+                                            .on_hover_text(
+                                                "Interval between crash-recovery snapshots saved to %APPDATA%\\rSynth",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.last_autosave_tick = Instant::now();
+                                            if self.config.autosave_enabled
+                                                && self.config.autosave_minutes > 0
+                                            {
+                                                self.write_autosave_file(true);
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ConfigTab::Audio => {
+                                    ui.heading("Devices");
+                                    let is_recording_audio =
+                                        self.shared.is_recording.load(Ordering::Relaxed);
+                                    let mut pending_driver_switch: Option<bool> = None;
+                                    let mut pending_audio_switch: Option<Option<String>> = None;
+                                    let mut pending_buffer_switch: Option<Option<u32>> = None;
+                                    let mut do_audio_refresh = false;
+
+                                    ui.horizontal(|ui| {
+                                        ui.label("Driver:");
+                                        let driver_label = if self.config.use_asio {
+                                            "ASIO (Low Latency)"
+                                        } else {
+                                            "Windows Audio (WASAPI)"
+                                        };
+                                        ui.add_enabled_ui(!is_recording_audio, |ui| {
+                                            egui::ComboBox::from_id_salt("cfg_audio_driver_combo")
+                                                .selected_text(driver_label)
+                                                .width(175.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            !self.config.use_asio,
+                                                            "Windows Audio (WASAPI)",
+                                                        )
+                                                        .clicked()
+                                                        && self.config.use_asio
+                                                    {
+                                                        pending_driver_switch = Some(false);
+                                                    }
+                                                    ui.add_enabled_ui(self.asio_available, |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.config.use_asio,
+                                                                "ASIO (Low Latency)",
+                                                            )
+                                                            .on_disabled_hover_text(
+                                                                "ASIO host not compiled in (enable cpal \"asio\" feature in Cargo.toml)",
+                                                            )
+                                                            .clicked()
+                                                            && !self.config.use_asio
+                                                        {
+                                                            pending_driver_switch = Some(true);
+                                                        }
+                                                    });
+                                                });
+                                        })
+                                        .response
+                                        .on_disabled_hover_text(
+                                            "Stop WAV recording before changing the audio driver",
+                                        );
+
+                                        ui.label("Buffer:");
+                                        let buf_label = self
+                                            .config
+                                            .audio_buffer_size
+                                            .map(|n| format!("{} smp", n))
+                                            .unwrap_or_else(|| "Default".to_string());
+                                        ui.add_enabled_ui(!is_recording_audio, |ui| {
+                                            egui::ComboBox::from_id_salt("cfg_audio_buffer_combo")
+                                                .selected_text(buf_label)
+                                                .width(88.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.config.audio_buffer_size.is_none(),
+                                                            "Default",
+                                                        )
+                                                        .clicked()
+                                                        && self.config.audio_buffer_size.is_some()
+                                                    {
+                                                        pending_buffer_switch = Some(None);
+                                                    }
+                                                    for frames in [64_u32, 128, 256, 512, 1024] {
+                                                        let sel = self.config.audio_buffer_size
+                                                            == Some(frames);
+                                                        if ui
+                                                            .selectable_label(
+                                                                sel,
+                                                                format!("{} samples", frames),
+                                                            )
+                                                            .clicked()
+                                                            && !sel
+                                                        {
+                                                            pending_buffer_switch =
+                                                                Some(Some(frames));
+                                                        }
+                                                    }
+                                                });
+                                        })
+                                        .response
+                                        .on_disabled_hover_text(
+                                            "Stop WAV recording before changing the buffer size",
+                                        );
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [125.0, 20.0],
+                                            egui::Label::new("Audio Output Device:"),
+                                        );
+                                        let default_name = if self.config.use_asio {
+                                            "Default ASIO Driver"
+                                        } else {
+                                            "System Default"
+                                        };
+                                        let selected_label = self
+                                            .config
+                                            .audio_output_device
+                                            .as_deref()
+                                            .unwrap_or(default_name);
+
+                                        ui.add_enabled_ui(!is_recording_audio, |ui| {
+                                            egui::ComboBox::from_id_salt("cfg_audio_output_combo")
+                                                .selected_text(selected_label)
+                                                .width(235.0)
+                                                .show_ui(ui, |ui| {
+                                                    let is_default =
+                                                        self.config.audio_output_device.is_none();
+                                                    if ui
+                                                        .selectable_label(is_default, default_name)
+                                                        .clicked()
+                                                        && !is_default
+                                                    {
+                                                        pending_audio_switch = Some(None);
+                                                    }
+                                                    for dev_name in &self.audio_output_devices {
+                                                        let is_sel = self
+                                                            .config
+                                                            .audio_output_device
+                                                            .as_deref()
+                                                            == Some(dev_name.as_str());
+                                                        if ui
+                                                            .selectable_label(is_sel, dev_name)
+                                                            .clicked()
+                                                            && !is_sel
+                                                        {
+                                                            pending_audio_switch =
+                                                                Some(Some(dev_name.clone()));
+                                                        }
+                                                    }
+                                                });
+                                        })
+                                        .response
+                                        .on_disabled_hover_text(
+                                            "Stop WAV recording before changing the audio output device",
+                                        );
+
+                                        if ui.button("Refresh").clicked() {
+                                            do_audio_refresh = true;
+                                        }
+                                    });
+
+                                    if do_audio_refresh {
+                                        self.refresh_audio_devices();
+                                    }
+                                    if let Some(new_asio) = pending_driver_switch {
+                                        self.switch_audio_output_config(
+                                            new_asio,
+                                            None,
+                                            self.config.audio_buffer_size,
+                                        );
+                                    } else if let Some(target_dev) = pending_audio_switch {
+                                        self.switch_audio_output_config(
+                                            self.config.use_asio && self.asio_available,
+                                            target_dev,
+                                            self.config.audio_buffer_size,
+                                        );
+                                    } else if let Some(target_buf) = pending_buffer_switch {
+                                        self.switch_audio_output_config(
+                                            self.config.use_asio && self.asio_available,
+                                            self.config.audio_output_device.clone(),
+                                            target_buf,
+                                        );
+                                    }
+
+                                    if let Some(err) = &self.audio_device_error {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Audio device error: {}",
+                                                err
+                                            ))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(240, 120, 110)),
+                                        );
+                                    } else if self.config.use_asio && !self.active_audio_is_asio {
+                                        let active_txt = self
+                                            .active_audio_device_name
+                                            .as_deref()
+                                            .unwrap_or("System Default");
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "ASIO unavailable; currently using Windows Audio: {}",
+                                                active_txt
+                                            ))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(245, 195, 95)),
+                                        );
+                                    } else if let Some(saved_dev) = &self.config.audio_output_device
+                                    {
+                                        if self.active_audio_device_name.as_deref()
+                                            != Some(saved_dev.as_str())
+                                        {
+                                            let active_txt = self
+                                                .active_audio_device_name
+                                                .as_deref()
+                                                .unwrap_or("System Default");
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Saved device unavailable; currently using: {}",
+                                                    active_txt
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(245, 195, 95)),
+                                            );
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let mut do_midi_refresh = false;
+
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [125.0, 20.0],
+                                            egui::Label::new("MIDI Input Device:"),
+                                        );
+                                        let current_name = self
+                                            .selected_midi_port
+                                            .and_then(|idx| self.midi_port_names.get(idx))
+                                            .cloned()
+                                            .unwrap_or_else(|| "None".to_string());
+
+                                        egui::ComboBox::from_id_salt("cfg_midi_port_combo")
+                                            .selected_text(current_name)
+                                            .width(235.0)
+                                            .show_ui(ui, |ui| {
+                                                let ports = self.midi_port_names.clone();
+                                                if ports.is_empty() {
+                                                    ui.label("No MIDI inputs detected");
+                                                } else {
+                                                    for (idx, name) in ports.iter().enumerate() {
+                                                        let sel = self.selected_midi_port
+                                                            == Some(idx);
+                                                        if ui
+                                                            .selectable_label(sel, name)
+                                                            .clicked()
+                                                        {
+                                                            self.connect_midi_port(idx);
+                                                        }
+                                                    }
+                                                }
+                                            });
+
+                                        if ui.button("Refresh Ports").clicked() {
+                                            do_midi_refresh = true;
+                                        }
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [125.0, 20.0],
+                                            egui::Label::new("MIDI Output Device:"),
+                                        );
+                                        let current_out_name = self
+                                            .config
+                                            .midi_output_device
+                                            .as_deref()
+                                            .unwrap_or("System Default (MIDI Mapper)");
+
+                                        let mut pending_midi_out: Option<Option<String>> = None;
+                                        egui::ComboBox::from_id_salt("cfg_midi_out_port_combo")
+                                            .selected_text(current_out_name)
+                                            .width(235.0)
+                                            .show_ui(ui, |ui| {
+                                                let is_def =
+                                                    self.config.midi_output_device.is_none();
+                                                if ui
+                                                    .selectable_label(
+                                                        is_def,
+                                                        "System Default (MIDI Mapper)",
+                                                    )
+                                                    .clicked()
+                                                    && !is_def
+                                                {
+                                                    pending_midi_out = Some(None);
+                                                }
+                                                for dev_name in &self.midi_out_port_names {
+                                                    let sel = self
+                                                        .config
+                                                        .midi_output_device
+                                                        .as_deref()
+                                                        == Some(dev_name.as_str());
+                                                    if ui.selectable_label(sel, dev_name).clicked()
+                                                        && !sel
+                                                    {
+                                                        pending_midi_out =
+                                                            Some(Some(dev_name.clone()));
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Destination MIDI output device used when the MIDI player's MIDI Out mode is enabled",
+                                            );
+
+                                        if ui.button("Refresh Ports").clicked() {
+                                            do_midi_refresh = true;
+                                        }
+
+                                        if let Some(next_dev) = pending_midi_out {
+                                            self.config.midi_output_device = next_dev.clone();
+                                            config_dirty = true;
+                                            let _ = self
+                                                .midi_out_tx
+                                                .send(MidiOutCmd::SetDevice(next_dev));
+                                        }
+                                    });
+
+                                    if do_midi_refresh {
+                                        self.refresh_midi_ports(false);
+                                    }
+
+                                    if let Ok(err_guard) = self.shared.midi_out_error.lock() {
+                                        if let Some(err) = err_guard.as_deref() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "MIDI output error: {}",
+                                                    err
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(240, 120, 110)),
+                                            );
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut self.config.save_midi_input_while_recording,
+                                            "Save MIDI input while recording",
+                                        )
+                                        .on_hover_text(
+                                            "When recording WAV from an external MIDI input device, also save the captured MIDI events as a .mid file next to the saved WAV (does not apply when playing a local MIDI file)",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                        self.shared.save_midi_input_while_recording.store(
+                                            self.config.save_midi_input_while_recording,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+
+                                    ui.separator();
+
+                                    ui.heading("MIDI Handling");
+                                    if ui
+                                        .checkbox(
+                                            &mut self.config.bypass_cc_remap_for_local_midi,
+                                            "Bypass CC remap for local MIDI files",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                        self.shared.bypass_cc_remap_local_midi.store(
+                                            self.config.bypass_cc_remap_for_local_midi,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.cc_src_input)
+                                                .range(0..=127)
+                                                .prefix("In CC "),
+                                        );
+                                        ui.label("->");
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.cc_dst_input)
+                                                .range(0..=127)
+                                                .prefix("Out CC "),
+                                        );
+                                        if ui.button("Apply Map").clicked() {
+                                            let src = self.cc_src_input.min(127);
+                                            let dst = self.cc_dst_input.min(127);
+                                            self.shared.cc_map[src]
+                                                .store(dst as u32, Ordering::Relaxed);
+                                            if src == dst {
+                                                self.config.cc_remaps.remove(&(src as u8));
+                                            } else {
+                                                self.config
+                                                    .cc_remaps
+                                                    .insert(src as u8, dst as u8);
+                                            }
+                                            config_dirty = true;
+                                        }
+                                        if ui.button("Reset Defaults").clicked() {
+                                            for i in 0..128 {
+                                                self.shared.cc_map[i]
+                                                    .store(i as u32, Ordering::Relaxed);
+                                            }
+                                            self.config.cc_remaps.clear();
+                                            config_dirty = true;
+                                        }
+                                    });
+
+                                    ui.add_space(3.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("cfg_cc_map_scroll")
+                                        .max_height(68.0)
+                                        .show(ui, |ui| {
+                                            for i in 0..128 {
+                                                let mapped = self.shared.cc_map[i]
+                                                    .load(Ordering::Relaxed)
+                                                    as usize;
+                                                if mapped != i {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(format!(
+                                                            "CC {}  ->  CC {}",
+                                                            i, mapped
+                                                        ));
+                                                        if ui.button("Clear").clicked() {
+                                                            self.shared.cc_map[i]
+                                                                .store(i as u32, Ordering::Relaxed);
+                                                            self.config
+                                                                .cc_remaps
+                                                                .remove(&(i as u8));
+                                                            config_dirty = true;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                }
+
+                                ConfigTab::Display => {
+                                    ui.heading("MIDI Visualizer LEDs");
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Note LED Fade (ms):");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.config.note_fade_ms)
+                                                    .range(0..=1500)
+                                                    .speed(5.0),
+                                            )
+                                            .on_hover_text(
+                                                "Fade-out duration for triggered note LEDs in the MIDI tab (0 to 1500 ms)",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.shared.note_fade_ms.store(
+                                                self.config.note_fade_ms,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Dim long notes after");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.config.note_dim_after_ms,
+                                                )
+                                                .range(0..=5000)
+                                                .speed(10.0),
+                                            )
+                                            .on_hover_text(
+                                                "Time a held note stays at full brightness before dimming (0 = disabled)",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.shared.note_dim_after_ms.store(
+                                                self.config.note_dim_after_ms,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        ui.label("ms, by");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.config.note_dim_percent,
+                                                )
+                                                .range(0..=100)
+                                                .speed(1.0),
+                                            )
+                                            .on_hover_text(
+                                                "How much held notes dim after the threshold (0% = no dimming, 100% = dim completely)",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.shared.note_dim_percent.store(
+                                                self.config.note_dim_percent,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        ui.label("%");
+                                    });
+                                }
+                            }
+                        });
+
+                        ui.separator();
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(220.0, 355.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(220.0);
+                                ui.add_space(6.0);
+                                ui.image((logo_tex.id(), Vec2::new(112.0, 112.0)));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!("rSynth {}", APP_VERSION))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "A 16-bus SoundFont (.sf2) workstation, MIDI player, and hardware-style mixing console with per-channel DSP, VST2 hosting, and SoundFont inspection.",
+                                    )
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(195, 205, 220)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Made in homage to VSampler and Vanbasco.",
+                                    )
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(210, 220, 235)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label(
+                                        egui::RichText::new("TabIt support thanks to ")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(180, 192, 210)),
+                                    );
+                                    ui.hyperlink_to(
+                                        egui::RichText::new("Brenton Bostick")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(110, 195, 255)),
+                                        "https://github.com/bostick/tabit-file-format",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("'s research.")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(180, 192, 210)),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                ui.hyperlink_to(
+                                    egui::RichText::new("https://roph.eu/synth")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(245, 115, 245)),
+                                    "https://roph.eu/synth",
+                                );
+                                ui.with_layout(
+                                    egui::Layout::bottom_up(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Written with Gemini, in Rust, using RustySynth.",
+                                            )
+                                            .size(10.5)
+                                            .italics()
+                                            .color(Color32::from_rgb(160, 175, 195)),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    });
+
+                    if config_dirty {
+                        self.config.save();
+                    }
+                });
+
+            if !open {
+                self.show_config_window = false;
+            }
+        }
+
+        // Startup Prompt when "debug": true was manually enabled in rSynth Config.json
+        if self.prompt_debug_enabled {
+            egui::Window::new("Debug Logging Enabled")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(400.0);
+                    ui.label(
+                        "Debug logging is currently enabled in rSynth Config.json and will remain active for this session.",
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Log output: {}",
+                            AppConfig::debug_log_path().display()
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(170, 182, 200)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Disable for Next Launch").clicked() {
+                            self.config.debug = false;
+                            self.config.save();
+                            self.prompt_debug_enabled = false;
+                        }
+                        if ui.button("Keep Enabled").clicked() {
+                            self.prompt_debug_enabled = false;
+                        }
+                    });
+                });
+        }
+
+        // Crash / Unclean Shutdown Auto-Save Recovery Prompt
+        if let Some(auto_data) = self.prompt_restore_autosave.clone() {
+            egui::Window::new("Recover Auto-Saved Session?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "rSynth did not close cleanly last time, and an auto-saved session was found.",
+                    );
+                    if let Some(name) = &auto_data.source_session_name {
+                        ui.label(
+                            egui::RichText::new(format!("Active Session: {}", name))
+                                .strong()
+                                .color(Color32::from_rgb(130, 225, 245)),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore from Auto-Save").clicked() {
+                            self.prompt_restore_autosave = None;
+                            self.restore_from_autosave(auto_data);
+                        }
+                        if ui.button("Discard & Start Fresh").clicked() {
+                            self.prompt_restore_autosave = None;
+                            self.clear_autosave_dirty_flag();
+                        }
+                    });
+                });
+        }
+
+        if let Some(last_path) = self.prompt_resume_last_session.clone() {
+            let fname = last_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Last Session")
+                .to_string();
+            egui::Window::new("Resume Previous Session?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Would you like to reload your last active session '{}'?",
+                        fname
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Load Last Session").clicked() {
+                            self.prompt_resume_last_session = None;
+                            self.load_session_from_path(last_path);
+                        }
+                        if ui.button("Start Fresh").clicked() {
+                            self.prompt_resume_last_session = None;
+                        }
+                    });
+                });
+        }
+
+        if self.prompt_missing_midi_output && self.has_midi_playback_output() {
+            self.prompt_missing_midi_output = false;
+            self.resume_play_after_output_prompt = false;
+        }
+
+        if self.prompt_missing_midi_output {
+            egui::Window::new("No Sound Output Selected")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(380.0);
+                    ui.label(
+                        "No Global SoundFont (.sf2) is loaded and MIDI Out is currently disabled.",
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Load a Global SoundFont (.sf2) to synthesize audio, or enable MIDI Out to play through Windows' default MIDI device.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(190, 200, 215)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Load SoundFont (.sf2)...").clicked() {
+                            self.prompt_missing_midi_output = false;
+                            self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);
+                        }
+                        if ui.button("Enable MIDI Out").clicked() {
+                            self.prompt_missing_midi_output = false;
+                            self.shared.midi_out_enabled.store(true, Ordering::Relaxed);
+                            let _ = self.audio_tx.send(AudioCmd::SetMidiOutEnabled(true));
+                            if self.resume_play_after_output_prompt
+                                && self.midi_loaded_song.is_some()
+                            {
+                                let _ = self.audio_tx.send(AudioCmd::MidiPlay);
+                            }
+                            self.resume_play_after_output_prompt = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.prompt_missing_midi_output = false;
+                            self.resume_play_after_output_prompt = false;
+                        }
+                    });
+                });
+        }
+
+        if self.prompt_unsaved_exit {
+            let s_name = self
+                .session_name
+                .as_deref()
+                .unwrap_or("Active Session")
+                .to_string();
+            egui::Window::new("Unsaved Session Changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Session '{}' has been modified since it was last saved.",
+                        s_name
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save & Exit").clicked() {
+                            if let Some(p) = self.session_path.clone() {
+                                self.save_session_to_path(p);
+                            }
+                            self.prompt_unsaved_exit = false;
+                            self.allow_close_now = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("Exit Without Saving").clicked() {
+                            self.prompt_unsaved_exit = false;
+                            self.allow_close_now = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.prompt_unsaved_exit = false;
+                        }
+                    });
+                });
+        }
+    }
+}

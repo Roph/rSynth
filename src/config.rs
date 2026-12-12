@@ -1,0 +1,885 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const APP_VERSION: &str = "2.5.0";
+pub(crate) const NUM_CHANNELS: usize = 16;
+pub(crate) const HEADROOM_BOOST: f32 = 16.0;
+pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+pub(crate) fn default_autosave_minutes() -> u32 {
+    5
+}
+pub(crate) fn default_note_fade_ms() -> u32 {
+    150
+}
+pub(crate) fn default_note_dim_after_ms() -> u32 {
+    750
+}
+pub(crate) fn default_note_dim_percent() -> u32 {
+    60
+}
+
+// ============================================================================
+// PERSISTENT APPLICATION CONFIG (rSynth Config.json) & AUTOSAVE
+// ============================================================================
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AppConfig {
+    #[serde(default)]
+    pub(crate) debug: bool,
+    #[serde(default = "default_true")]
+    pub(crate) autosave_enabled: bool,
+    #[serde(default = "default_autosave_minutes")]
+    pub(crate) autosave_minutes: u32,
+    #[serde(default = "default_true")]
+    pub(crate) bypass_cc_remap_for_local_midi: bool,
+    #[serde(default)]
+    pub(crate) save_midi_input_while_recording: bool,
+    #[serde(default = "default_note_fade_ms")]
+    pub(crate) note_fade_ms: u32,
+    #[serde(default = "default_note_dim_after_ms")]
+    pub(crate) note_dim_after_ms: u32,
+    #[serde(default = "default_note_dim_percent")]
+    pub(crate) note_dim_percent: u32,
+    #[serde(default)]
+    pub(crate) use_asio: bool,
+    #[serde(default)]
+    pub(crate) audio_output_device: Option<String>,
+    #[serde(default)]
+    pub(crate) audio_buffer_size: Option<u32>,
+    #[serde(default)]
+    pub(crate) midi_output_device: Option<String>,
+    #[serde(default)]
+    pub(crate) cc_remaps: BTreeMap<u8, u8>,
+    #[serde(default)]
+    pub(crate) last_sf2_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_midi_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_vst_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_fx_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_session_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_rec_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) last_session_path: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            debug: false,
+            autosave_enabled: true,
+            autosave_minutes: 5,
+            bypass_cc_remap_for_local_midi: true,
+            save_midi_input_while_recording: false,
+            note_fade_ms: 150,
+            note_dim_after_ms: 750,
+            note_dim_percent: 60,
+            use_asio: false,
+            audio_output_device: None,
+            audio_buffer_size: None,
+            midi_output_device: None,
+            cc_remaps: BTreeMap::new(),
+            last_sf2_dir: None,
+            last_midi_dir: None,
+            last_vst_dir: None,
+            last_fx_dir: None,
+            last_session_dir: None,
+            last_rec_dir: None,
+            last_session_path: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub(crate) fn data_dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("rSynth");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub(crate) fn config_path() -> PathBuf {
+        Self::data_dir().join("rSynth Config.json")
+    }
+
+    pub(crate) fn autosave_path() -> PathBuf {
+        Self::data_dir().join("rSynth Autosave.json")
+    }
+
+    pub(crate) fn temp_recording_path() -> PathBuf {
+        Self::data_dir().join("rSynth_TempRec.wav")
+    }
+
+    pub(crate) fn debug_log_path() -> PathBuf {
+        Self::data_dir().join("rSynth Debug.log")
+    }
+
+    pub(crate) fn crash_log_path() -> PathBuf {
+        Self::data_dir().join("rSynth Crash.log")
+    }
+
+    fn ensure_default_subfolder(
+        base: &Path,
+        folder_name: &str,
+        slot: &mut Option<String>,
+    ) -> bool {
+        let target = base.join(folder_name);
+        if !target.exists() && fs::create_dir_all(&target).is_ok() {
+            let is_unset = slot
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if is_unset {
+                *slot = Some(target.to_string_lossy().to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ensure_default_subfolders(cfg: &mut Self) -> bool {
+        let base = Self::data_dir();
+        let mut changed = false;
+        changed |= Self::ensure_default_subfolder(&base, "Sessions", &mut cfg.last_session_dir);
+        changed |= Self::ensure_default_subfolder(&base, "Presets", &mut cfg.last_fx_dir);
+        changed |= Self::ensure_default_subfolder(&base, "Recordings", &mut cfg.last_rec_dir);
+        changed
+    }
+
+    pub(crate) fn load() -> Self {
+        let p = Self::config_path();
+        let mut should_save = false;
+        let mut cfg = if let Ok(text) = fs::read_to_string(&p) {
+            if let Ok(mut loaded) = serde_json::from_str::<AppConfig>(&text) {
+                loaded.note_fade_ms = loaded.note_fade_ms.min(1500);
+                loaded.note_dim_after_ms = loaded.note_dim_after_ms.min(5000);
+                loaded.note_dim_percent = loaded.note_dim_percent.min(100);
+                if loaded.autosave_minutes == 0 {
+                    loaded.autosave_minutes = 5;
+                } else {
+                    loaded.autosave_minutes = loaded.autosave_minutes.min(120);
+                }
+                loaded
+            } else {
+                should_save = true;
+                Self::default()
+            }
+        } else {
+            should_save = true;
+            Self::default()
+        };
+
+        if Self::ensure_default_subfolders(&mut cfg) {
+            should_save = true;
+        }
+
+        if should_save {
+            cfg.save();
+        }
+        cfg
+    }
+
+    pub(crate) fn save(&self) {
+        let p = Self::config_path();
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(p, json);
+        }
+    }
+
+    pub(crate) fn populate_dir_if_empty(slot: &mut Option<String>, file_path: &Path) {
+        let is_empty = slot
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if is_empty {
+            if let Some(parent) = file_path.parent() {
+                *slot = Some(parent.to_string_lossy().to_string());
+            }
+        }
+    }
+}
+
+// ============================================================================
+// DEBUG LOGGER (ENABLED WHEN "debug": true IN rSynth Config.json)
+// ============================================================================
+pub(crate) struct DebugLogger {
+    pub(crate) enabled: AtomicBool,
+    pub(crate) lines: Mutex<VecDeque<String>>,
+    pub(crate) log_file: Mutex<Option<File>>,
+}
+
+impl DebugLogger {
+    pub(crate) fn new(enabled: bool) -> Self {
+        let file = if enabled {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(AppConfig::debug_log_path())
+                .ok()
+        } else {
+            None
+        };
+        let logger = Self {
+            enabled: AtomicBool::new(enabled),
+            lines: Mutex::new(VecDeque::with_capacity(400)),
+            log_file: Mutex::new(file),
+        };
+        if enabled {
+            logger.log(&format!(
+                "rSynth {} Debug Logging Enabled (writing to rSynth Debug.log)",
+                APP_VERSION
+            ));
+        }
+        logger
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let was = self.enabled.swap(enabled, Ordering::Relaxed);
+        if enabled && !was {
+            if let Ok(mut guard) = self.log_file.lock() {
+                *guard = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(AppConfig::debug_log_path())
+                    .ok();
+            }
+            self.log("Debug logging enabled.");
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn log(&self, msg: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        if let Ok(mut q) = self.lines.try_lock() {
+            if q.len() >= 350 {
+                q.pop_front();
+            }
+            q.push_back(msg.to_string());
+        }
+        if let Ok(mut f_guard) = self.log_file.try_lock() {
+            if let Some(f) = f_guard.as_mut() {
+                let _ = writeln!(f, "{}", msg);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut q) = self.lines.lock() {
+            q.clear();
+        }
+    }
+}
+
+// ============================================================================
+// WINDOWS MESSAGEBOX, EMBEDDED LOGO ICON, FILE NAMING & TELEMETRY HELPERS
+// ============================================================================
+pub(crate) fn show_windows_error_dialog(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+pub(crate) fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "rSynth {} encountered an unexpected error:\n\n{}",
+            APP_VERSION, info
+        );
+        let _ = fs::write(AppConfig::crash_log_path(), &msg);
+        show_windows_error_dialog("rSynth Error", &msg);
+    }));
+}
+
+pub(crate) fn sanitize_filename_component(raw: &str) -> String {
+    let invalid = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if invalid.contains(&c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "VST2".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn ensure_compound_extension(path: PathBuf, suffix: &str) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Preset");
+    if fname
+        .to_ascii_lowercase()
+        .ends_with(&suffix.to_ascii_lowercase())
+    {
+        return path;
+    }
+    let stem = fname.strip_suffix(".json").unwrap_or(fname);
+    let new_name = format!("{}{}", stem, suffix);
+    path.with_file_name(new_name)
+}
+
+pub(crate) fn load_embedded_logo_rgba() -> (Vec<u8>, u32, u32) {
+    if let Ok(img) = image::load_from_memory(EMBEDDED_LOGO_PNG) {
+        let rgba_img = img.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        return (rgba_img.into_raw(), w, h);
+    }
+    (vec![0, 0, 0, 255], 1, 1)
+}
+
+pub(crate) fn build_app_icon() -> egui::IconData {
+    let (rgba, width, height) = load_embedded_logo_rgba();
+    egui::IconData {
+        rgba,
+        width,
+        height,
+    }
+}
+
+pub(crate) struct ProcessTelemetry {
+    pub(crate) last_sample: Instant,
+    pub(crate) prev_sys_idle: u64,
+    pub(crate) prev_sys_kernel: u64,
+    pub(crate) prev_sys_user: u64,
+    pub(crate) prev_proc_kernel: u64,
+    pub(crate) prev_proc_user: u64,
+    pub(crate) cpu_percent: f32,
+    pub(crate) ram_mb: f32,
+}
+
+impl ProcessTelemetry {
+    pub(crate) fn new() -> Self {
+        let mut s = Self {
+            last_sample: Instant::now() - std::time::Duration::from_secs(2),
+            prev_sys_idle: 0,
+            prev_sys_kernel: 0,
+            prev_sys_user: 0,
+            prev_proc_kernel: 0,
+            prev_proc_user: 0,
+            cpu_percent: 0.0,
+            ram_mb: 0.0,
+        };
+        s.poll();
+        s
+    }
+
+    pub(crate) fn poll(&mut self) {
+        if self.last_sample.elapsed().as_millis() < 500 {
+            return;
+        }
+        self.last_sample = Instant::now();
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        impl FileTime {
+            fn to_u64(&self) -> u64 {
+                ((self.high as u64) << 32) | (self.low as u64)
+            }
+        }
+
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetSystemTimes(
+                idle: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn GetProcessTimes(
+                process: *mut std::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut idle = FileTime { low: 0, high: 0 };
+            let mut sys_k = FileTime { low: 0, high: 0 };
+            let mut sys_u = FileTime { low: 0, high: 0 };
+            let mut c_t = FileTime { low: 0, high: 0 };
+            let mut e_t = FileTime { low: 0, high: 0 };
+            let mut proc_k = FileTime { low: 0, high: 0 };
+            let mut proc_u = FileTime { low: 0, high: 0 };
+
+            if GetSystemTimes(&mut idle, &mut sys_k, &mut sys_u) != 0
+                && GetProcessTimes(proc, &mut c_t, &mut e_t, &mut proc_k, &mut proc_u) != 0
+            {
+                let si = idle.to_u64();
+                let sk = sys_k.to_u64();
+                let su = sys_u.to_u64();
+                let pk = proc_k.to_u64();
+                let pu = proc_u.to_u64();
+
+                if self.prev_sys_kernel > 0 {
+                    let sys_total = (sk.saturating_sub(self.prev_sys_kernel))
+                        + (su.saturating_sub(self.prev_sys_user));
+                    let proc_total = (pk.saturating_sub(self.prev_proc_kernel))
+                        + (pu.saturating_sub(self.prev_proc_user));
+                    if sys_total > 0 {
+                        self.cpu_percent =
+                            ((proc_total as f64 / sys_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                    }
+                }
+                self.prev_sys_idle = si;
+                self.prev_sys_kernel = sk;
+                self.prev_sys_user = su;
+                self.prev_proc_kernel = pk;
+                self.prev_proc_user = pu;
+            }
+
+            let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if K32GetProcessMemoryInfo(proc, &mut pmc, pmc.cb) != 0 {
+                self.ram_mb = pmc.working_set_size as f32 / (1024.0 * 1024.0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// ATOMIC HELPERS & LOCK-FREE AUDIO/UI TELEMETRY
+// ============================================================================
+pub(crate) fn f32_to_bits(v: f32) -> u32 {
+    v.to_bits()
+}
+pub(crate) fn bits_to_f32(b: u32) -> f32 {
+    f32::from_bits(b)
+}
+pub(crate) fn f64_to_bits(v: f64) -> u64 {
+    v.to_bits()
+}
+pub(crate) fn bits_to_f64(b: u64) -> f64 {
+    f64::from_bits(b)
+}
+
+#[inline]
+pub(crate) fn db_to_gain(db: f32) -> f32 {
+    if db <= -59.95 {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+#[inline]
+pub(crate) fn fader_norm_to_db(norm: f32) -> f32 {
+    let t = norm.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        -60.0
+    } else if t < 0.65 {
+        let u = t / 0.65;
+        -60.0 * (1.0 - u).powf(1.55)
+    } else {
+        let u = (t - 0.65) / 0.35;
+        24.0 * u
+    }
+}
+
+#[inline]
+pub(crate) fn db_to_fader_norm(db: f32) -> f32 {
+    let d = db.clamp(-60.0, 24.0);
+    if d <= -59.95 {
+        0.0
+    } else if d <= 0.0 {
+        let u = 1.0 - (-d / 60.0).powf(1.0 / 1.55);
+        (u * 0.65).clamp(0.0, 0.65)
+    } else {
+        (0.65 + (d / 24.0) * 0.35).clamp(0.65, 1.0)
+    }
+}
+
+#[inline]
+pub(crate) fn reverb_dial_norm_to_db(norm: f32) -> f32 {
+    let t = norm.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        -60.0
+    } else if t <= 0.25 {
+        let u = t / 0.25;
+        -10.0 - 50.0 * (1.0 - u).powf(1.8)
+    } else {
+        let u = (t - 0.25) / 0.75;
+        -10.0 + u * 22.0
+    }
+}
+
+#[inline]
+pub(crate) fn reverb_db_to_dial_norm(db: f32) -> f32 {
+    let d = db.clamp(-60.0, 12.0);
+    if d <= -59.95 {
+        0.0
+    } else if d <= -10.0 {
+        let u = 1.0 - ((-10.0 - d) / 50.0).clamp(0.0, 1.0).powf(1.0 / 1.8);
+        (u * 0.25).clamp(0.0, 0.25)
+    } else {
+        let u = (d + 10.0) / 22.0;
+        (0.25 + u * 0.75).clamp(0.25, 1.0)
+    }
+}
+
+#[inline]
+pub(crate) fn level_to_meter_norm(linear: f32) -> f32 {
+    if linear <= 1e-5 {
+        return 0.0;
+    }
+    let db = 20.0 * linear.log10();
+    ((db + 60.0) / 66.0).clamp(0.0, 1.0)
+}
+
+pub(crate) struct ChannelAtomics {
+    pub(crate) fader_l_db: AtomicU32,
+    pub(crate) fader_r_db: AtomicU32,
+    pub(crate) linked: AtomicBool,
+    pub(crate) pan: AtomicU32,
+    pub(crate) mute: AtomicBool,
+    pub(crate) solo: AtomicBool,
+    pub(crate) emphasis: AtomicBool,
+    pub(crate) limiter: AtomicBool,
+    pub(crate) fx_enabled: AtomicBool,
+    pub(crate) reverb_enabled: AtomicBool,
+    pub(crate) reverb_algo: AtomicU32,
+    pub(crate) reverb_mix: AtomicU32,
+    pub(crate) reverb_dry_db: AtomicU32,
+    pub(crate) reverb_size: AtomicU32,
+    pub(crate) reverb_width: AtomicU32,
+    pub(crate) reverb_damp: AtomicU32,
+    pub(crate) reverb_feedback: AtomicU32,
+    pub(crate) eq_enabled: AtomicBool,
+    pub(crate) eq_preamp_db: AtomicU32,
+    pub(crate) eq_bands_db: [AtomicU32; 12],
+    pub(crate) peak_inst_l: AtomicU32,
+    pub(crate) peak_inst_r: AtomicU32,
+    pub(crate) peak_out_l: AtomicU32,
+    pub(crate) peak_out_r: AtomicU32,
+    pub(crate) clip_l: AtomicBool,
+    pub(crate) clip_r: AtomicBool,
+    pub(crate) midi_activity_ms: AtomicU64,
+    /// Per-MIDI-note (0..127) held state (true while NOTE ON with vel > 0 is active)
+    pub(crate) note_is_on: [AtomicBool; 128],
+    /// Per-MIDI-note (0..127) timestamp in elapsed_ms() when NOTE ON occurred (for 750ms sustain dim)
+    pub(crate) note_on_ms: [AtomicU64; 128],
+    /// Per-MIDI-note (0..127) timestamp in elapsed_ms() when NOTE OFF occurred (for LED fade-out)
+    pub(crate) note_off_ms: [AtomicU64; 128],
+}
+
+impl ChannelAtomics {
+    pub(crate) fn new(is_master: bool) -> Self {
+        Self {
+            fader_l_db: AtomicU32::new(f32_to_bits(0.0)),
+            fader_r_db: AtomicU32::new(f32_to_bits(0.0)),
+            linked: AtomicBool::new(true),
+            pan: AtomicU32::new(f32_to_bits(0.0)),
+            mute: AtomicBool::new(false),
+            solo: AtomicBool::new(false),
+            emphasis: AtomicBool::new(false),
+            limiter: AtomicBool::new(is_master),
+            fx_enabled: AtomicBool::new(true),
+            reverb_enabled: AtomicBool::new(true),
+            reverb_algo: AtomicU32::new(0),
+            reverb_mix: AtomicU32::new(f32_to_bits(-12.0)),
+            reverb_dry_db: AtomicU32::new(f32_to_bits(0.0)),
+            reverb_size: AtomicU32::new(f32_to_bits(0.60)),
+            reverb_width: AtomicU32::new(f32_to_bits(1.0)),
+            reverb_damp: AtomicU32::new(f32_to_bits(0.50)),
+            reverb_feedback: AtomicU32::new(f32_to_bits(0.75)),
+            eq_enabled: AtomicBool::new(true),
+            eq_preamp_db: AtomicU32::new(f32_to_bits(0.0)),
+            eq_bands_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
+            peak_inst_l: AtomicU32::new(0),
+            peak_inst_r: AtomicU32::new(0),
+            peak_out_l: AtomicU32::new(0),
+            peak_out_r: AtomicU32::new(0),
+            clip_l: AtomicBool::new(false),
+            clip_r: AtomicBool::new(false),
+            midi_activity_ms: AtomicU64::new(0),
+            note_is_on: std::array::from_fn(|_| AtomicBool::new(false)),
+            note_on_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            note_off_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn update_peaks(&self, inst_l: f32, inst_r: f32, out_l: f32, out_r: f32) {
+        let prev_il = bits_to_f32(self.peak_inst_l.load(Ordering::Relaxed));
+        let prev_ir = bits_to_f32(self.peak_inst_r.load(Ordering::Relaxed));
+        self.peak_inst_l
+            .store(f32_to_bits(inst_l.max(prev_il * 0.88)), Ordering::Relaxed);
+        self.peak_inst_r
+            .store(f32_to_bits(inst_r.max(prev_ir * 0.88)), Ordering::Relaxed);
+
+        let prev_ol = bits_to_f32(self.peak_out_l.load(Ordering::Relaxed));
+        let prev_or = bits_to_f32(self.peak_out_r.load(Ordering::Relaxed));
+        self.peak_out_l
+            .store(f32_to_bits(out_l.max(prev_ol * 0.88)), Ordering::Relaxed);
+        self.peak_out_r
+            .store(f32_to_bits(out_r.max(prev_or * 0.88)), Ordering::Relaxed);
+
+        if out_l > 1.0 {
+            self.clip_l.store(true, Ordering::Relaxed);
+        }
+        if out_r > 1.0 {
+            self.clip_r.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn clear_note_hits(&self) {
+        for i in 0..128 {
+            self.note_is_on[i].store(false, Ordering::Relaxed);
+            self.note_on_ms[i].store(0, Ordering::Relaxed);
+            self.note_off_ms[i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct SharedMixerState {
+    pub(crate) channels: [ChannelAtomics; NUM_CHANNELS],
+    pub(crate) master: ChannelAtomics,
+    pub(crate) soft_limiter_mode: AtomicBool,
+    pub(crate) meter_post_fader: AtomicBool,
+    pub(crate) is_recording: AtomicBool,
+    pub(crate) bypass_cc_remap_local_midi: AtomicBool,
+    pub(crate) save_midi_input_while_recording: AtomicBool,
+    pub(crate) note_fade_ms: AtomicU32,
+    pub(crate) note_dim_after_ms: AtomicU32,
+    pub(crate) note_dim_percent: AtomicU32,
+    pub(crate) cc_map: [AtomicU32; 128],
+    pub(crate) preset_names: Mutex<Vec<String>>,
+    pub(crate) channel_bank_patch: Mutex<[(u16, u8); NUM_CHANNELS]>,
+    pub(crate) global_midi_activity_ms: AtomicU64,
+    pub(crate) active_polyphony: AtomicU32,
+    pub(crate) start_instant: Instant,
+    pub(crate) debug: DebugLogger,
+
+    // MIDI File Player Telemetry & Real-time Controls
+    pub(crate) midi_playing: AtomicBool,
+    pub(crate) midi_paused: AtomicBool,
+    pub(crate) midi_out_enabled: AtomicBool,
+    pub(crate) midi_out_error: Mutex<Option<String>>,
+    pub(crate) midi_pos_sec_bits: AtomicU64,
+    pub(crate) midi_dur_sec_bits: AtomicU64,
+    pub(crate) midi_current_bpm_bits: AtomicU32,
+    pub(crate) midi_tempo_pct_bits: AtomicU32,
+    pub(crate) midi_key_shift: AtomicI32,
+    pub(crate) midi_song_finished_count: AtomicU32,
+}
+
+impl SharedMixerState {
+    pub(crate) fn new(cfg: &AppConfig) -> Self {
+        let channels = std::array::from_fn(|_| ChannelAtomics::new(false));
+        let master = ChannelAtomics::new(true);
+        let cc_map = std::array::from_fn(|i| AtomicU32::new(i as u32));
+        for (&src, &dst) in &cfg.cc_remaps {
+            if (src as usize) < 128 && (dst as usize) < 128 {
+                cc_map[src as usize].store(dst as u32, Ordering::Relaxed);
+            }
+        }
+        let preset_names = (0..NUM_CHANNELS)
+            .map(|i| {
+                if i == 9 {
+                    "STANDARD".to_string()
+                } else {
+                    "Piano 1".to_string()
+                }
+            })
+            .collect();
+        let bank_patch = std::array::from_fn(|ch| if ch == 9 { (128, 0) } else { (0, 0) });
+
+        Self {
+            channels,
+            master,
+            soft_limiter_mode: AtomicBool::new(true),
+            meter_post_fader: AtomicBool::new(true),
+            is_recording: AtomicBool::new(false),
+            bypass_cc_remap_local_midi: AtomicBool::new(cfg.bypass_cc_remap_for_local_midi),
+            save_midi_input_while_recording: AtomicBool::new(cfg.save_midi_input_while_recording),
+            note_fade_ms: AtomicU32::new(cfg.note_fade_ms.min(1500)),
+            note_dim_after_ms: AtomicU32::new(cfg.note_dim_after_ms.min(5000)),
+            note_dim_percent: AtomicU32::new(cfg.note_dim_percent.min(100)),
+            cc_map,
+            preset_names: Mutex::new(preset_names),
+            channel_bank_patch: Mutex::new(bank_patch),
+            global_midi_activity_ms: AtomicU64::new(0),
+            active_polyphony: AtomicU32::new(0),
+            start_instant: Instant::now(),
+            debug: DebugLogger::new(cfg.debug),
+
+            midi_playing: AtomicBool::new(false),
+            midi_paused: AtomicBool::new(false),
+            midi_out_enabled: AtomicBool::new(false),
+            midi_out_error: Mutex::new(None),
+            midi_pos_sec_bits: AtomicU64::new(f64_to_bits(0.0)),
+            midi_dur_sec_bits: AtomicU64::new(f64_to_bits(0.0)),
+            midi_current_bpm_bits: AtomicU32::new(f32_to_bits(120.0)),
+            midi_tempo_pct_bits: AtomicU32::new(f32_to_bits(100.0)),
+            midi_key_shift: AtomicI32::new(0),
+            midi_song_finished_count: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64 + 1
+    }
+
+    pub(crate) fn clear_all_peaks(&self) {
+        for ch in &self.channels {
+            ch.clip_l.store(false, Ordering::Relaxed);
+            ch.clip_r.store(false, Ordering::Relaxed);
+            ch.peak_inst_l.store(0, Ordering::Relaxed);
+            ch.peak_inst_r.store(0, Ordering::Relaxed);
+            ch.peak_out_l.store(0, Ordering::Relaxed);
+            ch.peak_out_r.store(0, Ordering::Relaxed);
+        }
+        self.master.clip_l.store(false, Ordering::Relaxed);
+        self.master.clip_r.store(false, Ordering::Relaxed);
+        self.master.peak_inst_l.store(0, Ordering::Relaxed);
+        self.master.peak_inst_r.store(0, Ordering::Relaxed);
+        self.master.peak_out_l.store(0, Ordering::Relaxed);
+        self.master.peak_out_r.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_all_note_hits(&self) {
+        for ch in &self.channels {
+            ch.clear_note_hits();
+        }
+    }
+}
+
+pub(crate) enum PendingFileDialog {
+    LoadGlobalSf2,
+    LoadChannelSf2 { ch: usize },
+    BrowseExplorerSf2,
+    OpenMidiFile,
+    AddMidiPlaylistFiles,
+    SaveSession,
+    LoadSession,
+    StopRecordingSaveAs,
+    AddChannelVst { ch: usize },
+    AddMasterVst,
+    SaveReverb { ch: usize },
+    LoadReverb { ch: usize },
+    SaveEq { ch: usize },
+    LoadEq { ch: usize },
+    SaveChannelVstPreset { ch: usize, slot_idx: usize },
+    LoadChannelVstPreset { ch: usize, slot_idx: usize },
+    SaveMasterVstPreset { slot_idx: usize },
+    LoadMasterVstPreset { slot_idx: usize },
+    BrowseConfigDir { target: ConfigDirTarget },
+    ExportTbtToMidi { source_path: PathBuf },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigDirTarget {
+    Sf2,
+    Midi,
+    Vst,
+    Fx,
+    Session,
+    Rec,
+}
+
+pub(crate) struct IncomingMidiEvent {
+    pub(crate) status: u8,
+    pub(crate) data1: u8,
+    pub(crate) data2: u8,
+}
+
+#[derive(Clone)]
+pub(crate) struct UiVstInfo {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) dll_path: PathBuf,
+    pub(crate) bypassed: Arc<AtomicBool>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) enum ActiveTab {
+    Mixer,
+    Sf2Explorer,
+    MidiPlayer,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) enum ConfigTab {
+    General,
+    Audio,
+    Display,
+}

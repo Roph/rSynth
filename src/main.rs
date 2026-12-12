@@ -1,0 +1,1688 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio_io;
+mod config;
+mod dsp;
+mod midi_engine;
+mod session;
+mod tbt;
+mod ui;
+mod vst;
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crossbeam_channel::{unbounded, Sender};
+use eframe::egui;
+use midir::{Ignore, MidiInput, MidiInputConnection};
+use rustysynth::SoundFont;
+
+use crate::audio_io::{
+    build_and_start_audio_stream, enumerate_audio_output_devices, is_asio_available,
+};
+use crate::config::*;
+use crate::dsp::{StereoGraphicEq12, StereoReverb};
+use crate::midi_engine::{
+    enumerate_midi_output_devices, parse_standard_midi_file, spawn_midi_out_worker, AudioCmd,
+    AudioThreadDsp, LoadedMidiSong, MidiOutCmd, RepeatMode, Sf2Catalog,
+};
+use crate::session::{
+    AutosaveFileData, EqPresetData, MixerSessionData, ReverbPresetData, VstPresetFileData,
+};
+use crate::ui::dnd::UiDropZones;
+use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState, VstGuiManager};
+
+// ============================================================================
+// MAIN APPLICATION STATE
+// ============================================================================
+pub(crate) struct RophSynthApp {
+    pub(crate) shared: Arc<SharedMixerState>,
+    pub(crate) audio_tx: Sender<AudioCmd>,
+    pub(crate) sample_rate: f32,
+
+    pub(crate) dsp: Arc<Mutex<AudioThreadDsp>>,
+    pub(crate) _audio_stream: Option<cpal::Stream>,
+    pub(crate) asio_available: bool,
+    pub(crate) active_audio_is_asio: bool,
+    pub(crate) audio_output_devices: Vec<String>,
+    pub(crate) active_audio_device_name: Option<String>,
+    pub(crate) audio_device_error: Option<String>,
+    pub(crate) midi_out_tx: Sender<MidiOutCmd>,
+    pub(crate) midi_out_port_names: Vec<String>,
+
+    pub(crate) midi_port_names: Vec<String>,
+    pub(crate) selected_midi_port: Option<usize>,
+    pub(crate) _midi_conn: Option<MidiInputConnection<()>>,
+    pub(crate) midi_tx: Sender<IncomingMidiEvent>,
+
+    pub(crate) active_tab: ActiveTab,
+    pub(crate) global_sf2: Option<Arc<SoundFont>>,
+    pub(crate) global_sf2_path: Option<PathBuf>,
+    pub(crate) global_sf2_catalog: Sf2Catalog,
+
+    pub(crate) channel_custom_sf2: [Option<Arc<SoundFont>>; NUM_CHANNELS],
+    pub(crate) channel_custom_sf2_path: [Option<PathBuf>; NUM_CHANNELS],
+    pub(crate) channel_custom_catalog: [Option<Sf2Catalog>; NUM_CHANNELS],
+    pub(crate) channel_locked_preset: [Option<(u16, u8)>; NUM_CHANNELS],
+
+    pub(crate) explorer_sf2: Option<Arc<SoundFont>>,
+    pub(crate) explorer_sf2_path: Option<PathBuf>,
+    pub(crate) explorer_catalog: Sf2Catalog,
+    pub(crate) explorer_selected_bank: u16,
+    pub(crate) explorer_selected_patch: u8,
+    pub(crate) explorer_scroll_to_selected_frames: u8,
+    pub(crate) explorer_scroll_piano_center: bool,
+    pub(crate) explorer_held_key: Option<i32>,
+
+    // MIDI File Player & Playlist State
+    pub(crate) midi_playlist: Vec<PathBuf>,
+    pub(crate) midi_selected_idx: Option<usize>,
+    pub(crate) midi_loaded_song: Option<Arc<LoadedMidiSong>>,
+    pub(crate) midi_autoplay: bool,
+    pub(crate) midi_shuffle: bool,
+    pub(crate) midi_repeat_mode: RepeatMode,
+    pub(crate) last_observed_song_finish_count: u32,
+    pub(crate) shuffle_rng_state: u64,
+
+    pub(crate) next_vst_id: u64,
+    pub(crate) channel_vst_ui: [Vec<UiVstInfo>; NUM_CHANNELS],
+    pub(crate) master_vst_ui: Vec<UiVstInfo>,
+    pub(crate) vst_gui_manager: VstGuiManager,
+
+    pub(crate) open_fx_drawer_ch: Option<usize>,
+    pub(crate) show_master_fx_drawer: bool,
+    pub(crate) pending_file_dialog: Option<PendingFileDialog>,
+    pub(crate) show_config_window: bool,
+    pub(crate) active_config_tab: ConfigTab,
+    pub(crate) show_debug_window: bool,
+    pub(crate) about_logo_texture: Option<egui::TextureHandle>,
+    pub(crate) cc_src_input: usize,
+    pub(crate) cc_dst_input: usize,
+    pub(crate) active_temp_rec_path: Option<PathBuf>,
+
+    pub(crate) config: AppConfig,
+    pub(crate) last_autosave_tick: Instant,
+    pub(crate) session_path: Option<PathBuf>,
+    pub(crate) session_name: Option<String>,
+    pub(crate) saved_session_snapshot: Option<String>,
+    pub(crate) prompt_restore_autosave: Option<AutosaveFileData>,
+    pub(crate) prompt_resume_last_session: Option<PathBuf>,
+    pub(crate) prompt_unsaved_exit: bool,
+    pub(crate) prompt_missing_midi_output: bool,
+    pub(crate) prompt_debug_enabled: bool,
+    pub(crate) resume_play_after_output_prompt: bool,
+    pub(crate) allow_close_now: bool,
+
+    pub(crate) drop_zones: UiDropZones,
+    pub(crate) dll_vst_verify_cache: HashMap<PathBuf, bool>,
+
+    pub(crate) telemetry: ProcessTelemetry,
+}
+
+impl RophSynthApp {
+    pub(crate) fn new() -> Result<Self, String> {
+        let config = AppConfig::load();
+        let shared = Arc::new(SharedMixerState::new(&config));
+        let (audio_tx, audio_rx) = unbounded::<AudioCmd>();
+        let (midi_tx, midi_rx) = unbounded::<IncomingMidiEvent>();
+        let midi_out_tx = spawn_midi_out_worker(Arc::clone(&shared));
+        if config.midi_output_device.is_some() {
+            let _ = midi_out_tx.send(MidiOutCmd::SetDevice(config.midi_output_device.clone()));
+        }
+
+        let initial_sr = 44100.0_f32;
+        let dsp = Arc::new(Mutex::new(AudioThreadDsp {
+            sample_rate: initial_sr,
+            audio_rx,
+            midi_rx,
+            midi_out_tx: midi_out_tx.clone(),
+            midi_out_enabled: false,
+            global_sf2: None,
+            custom_sf2: std::array::from_fn(|_| None),
+            locked_preset: [None; NUM_CHANNELS],
+            synths: std::array::from_fn(|_| None),
+            audition_sf2: None,
+            audition_bank: 0,
+            audition_patch: 0,
+            audition_vel_trim: 1.0,
+            audition_synth: None,
+            bank_msb: [0; NUM_CHANNELS],
+            bank_lsb: [0; NUM_CHANNELS],
+            program: [0; NUM_CHANNELS],
+            cc7_val: [100; NUM_CHANNELS],
+            cc11_val: [127; NUM_CHANNELS],
+            cc7_gain_smooth: [(100.0_f32 / 127.0).powi(2); NUM_CHANNELS],
+            cc11_gain_smooth: [1.0; NUM_CHANNELS],
+            vel_trim_gain: [1.0; NUM_CHANNELS],
+            active_notes: [[false; 128]; NUM_CHANNELS],
+            audition_notes: [false; 128],
+            debug_watch_ch: None,
+            reverbs: std::array::from_fn(|_| StereoReverb::new(initial_sr)),
+            eqs: std::array::from_fn(|_| StereoGraphicEq12::new(initial_sr)),
+            channel_vsts: std::array::from_fn(|_| Vec::new()),
+            master_vsts: Vec::new(),
+            wav_writer: None,
+            active_rec_path: None,
+            rec_saw_local_midi: false,
+            rec_sample_cursor: 0,
+            rec_sample_rate: initial_sr,
+            rec_events: Vec::with_capacity(131_072),
+            ch_l: vec![0.0; 4096],
+            ch_r: vec![0.0; 4096],
+            aud_l: vec![0.0; 4096],
+            aud_r: vec![0.0; 4096],
+            mix_l: vec![0.0; 4096],
+            mix_r: vec![0.0; 4096],
+            out_scratch: vec![0.0; 8192],
+            stream_fade_in_rem: 0,
+            stream_fade_in_total: 0,
+            live_channel_state_backup: None,
+
+            midi_song: None,
+            midi_event_cursor: 0,
+            midi_playhead_sec: 0.0,
+            midi_playing: false,
+            midi_paused: false,
+            midi_active_us_per_qn: 500_000,
+        }));
+
+        let asio_available = is_asio_available();
+        let mut active_audio_is_asio = config.use_asio && asio_available;
+        let mut startup_audio_error: Option<String> = None;
+
+        let (stream, sample_rate, actual_audio_name) = match build_and_start_audio_stream(
+            active_audio_is_asio,
+            config.audio_output_device.as_deref(),
+            config.audio_buffer_size,
+            &dsp,
+            &shared,
+        ) {
+            Ok(res) => res,
+            Err(first_err) => {
+                if config.audio_output_device.is_some() {
+                    match build_and_start_audio_stream(
+                        active_audio_is_asio,
+                        None,
+                        config.audio_buffer_size,
+                        &dsp,
+                        &shared,
+                    ) {
+                        Ok(res) => res,
+                        Err(second_err) if active_audio_is_asio => {
+                            active_audio_is_asio = false;
+                            startup_audio_error = Some(second_err);
+                            build_and_start_audio_stream(false, None, None, &dsp, &shared)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else if active_audio_is_asio {
+                    active_audio_is_asio = false;
+                    startup_audio_error = Some(first_err);
+                    build_and_start_audio_stream(false, None, None, &dsp, &shared)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        let audio_output_devices = enumerate_audio_output_devices(config.use_asio && asio_available);
+
+        let mut prompt_restore_autosave: Option<AutosaveFileData> = None;
+        let autosave_p = AppConfig::autosave_path();
+        if autosave_p.exists() {
+            if let Ok(txt) = fs::read_to_string(&autosave_p) {
+                if let Ok(auto_data) = serde_json::from_str::<AutosaveFileData>(&txt) {
+                    if auto_data.dirty {
+                        prompt_restore_autosave = Some(auto_data);
+                    }
+                }
+            }
+        }
+
+        let prompt_resume_last_session = if prompt_restore_autosave.is_none() {
+            config
+                .last_session_path
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+        } else {
+            None
+        };
+
+        let debug_initial = config.debug;
+        let mut app = Self {
+            shared,
+            audio_tx,
+            sample_rate,
+            dsp,
+            _audio_stream: Some(stream),
+            asio_available,
+            active_audio_is_asio,
+            audio_output_devices,
+            active_audio_device_name: Some(actual_audio_name),
+            audio_device_error: startup_audio_error,
+            midi_out_tx,
+            midi_out_port_names: enumerate_midi_output_devices(),
+            midi_port_names: Vec::new(),
+            selected_midi_port: None,
+            _midi_conn: None,
+            midi_tx,
+            active_tab: ActiveTab::Mixer,
+            global_sf2: None,
+            global_sf2_path: None,
+            global_sf2_catalog: Sf2Catalog::default(),
+            channel_custom_sf2: std::array::from_fn(|_| None),
+            channel_custom_sf2_path: std::array::from_fn(|_| None),
+            channel_custom_catalog: std::array::from_fn(|_| None),
+            channel_locked_preset: [None; NUM_CHANNELS],
+            explorer_sf2: None,
+            explorer_sf2_path: None,
+            explorer_catalog: Sf2Catalog::default(),
+            explorer_selected_bank: 0,
+            explorer_selected_patch: 0,
+            explorer_scroll_to_selected_frames: 0,
+            explorer_scroll_piano_center: true,
+            explorer_held_key: None,
+            midi_playlist: Vec::new(),
+            midi_selected_idx: None,
+            midi_loaded_song: None,
+            midi_autoplay: true,
+            midi_shuffle: false,
+            midi_repeat_mode: RepeatMode::All,
+            last_observed_song_finish_count: 0,
+            shuffle_rng_state: 0x5EED_CAFE_BABE_1234,
+            next_vst_id: 1,
+            channel_vst_ui: std::array::from_fn(|_| Vec::new()),
+            master_vst_ui: Vec::new(),
+            vst_gui_manager: VstGuiManager::new(),
+            open_fx_drawer_ch: None,
+            show_master_fx_drawer: false,
+            pending_file_dialog: None,
+            show_config_window: false,
+            active_config_tab: ConfigTab::General,
+            show_debug_window: debug_initial,
+            about_logo_texture: None,
+            cc_src_input: 91,
+            cc_dst_input: 7,
+            active_temp_rec_path: None,
+            config,
+            last_autosave_tick: Instant::now(),
+            session_path: None,
+            session_name: None,
+            saved_session_snapshot: None,
+            prompt_restore_autosave,
+            prompt_resume_last_session,
+            prompt_unsaved_exit: false,
+            prompt_missing_midi_output: false,
+            prompt_debug_enabled: debug_initial,
+            resume_play_after_output_prompt: false,
+            allow_close_now: false,
+            drop_zones: UiDropZones::default(),
+            dll_vst_verify_cache: HashMap::new(),
+            telemetry: ProcessTelemetry::new(),
+        };
+
+        app.refresh_midi_ports(true);
+
+        // Handle command-line file arguments ("Open with -> rSynth")
+        let mut cli_session: Option<PathBuf> = None;
+        let mut cli_sf2: Option<PathBuf> = None;
+        let mut cli_midi_paths: Vec<PathBuf> = Vec::new();
+        for arg in std::env::args_os().skip(1) {
+            let p = PathBuf::from(arg);
+            if !p.is_file() {
+                continue;
+            }
+            let fname_lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let ext_lower = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if ext_lower == "sf2" {
+                cli_sf2 = Some(p);
+            } else if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
+                cli_midi_paths.push(p);
+            } else if ext_lower == "json"
+                && !fname_lower.ends_with(".reverb.json")
+                && !fname_lower.ends_with(".eq.json")
+                && !fname_lower.ends_with(".vst.json")
+                && cli_session.is_none()
+            {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    if serde_json::from_str::<MixerSessionData>(&txt).is_ok() {
+                        cli_session = Some(p);
+                    }
+                }
+            }
+        }
+
+        let mut handled_cli_file = false;
+        if let Some(sess_path) = cli_session {
+            app.load_session_from_path(sess_path);
+            handled_cli_file = true;
+        }
+        if let Some(sf2_path) = cli_sf2 {
+            app.load_global_sf2_from_path(sf2_path);
+            handled_cli_file = true;
+        }
+        if !cli_midi_paths.is_empty() {
+            app.active_tab = ActiveTab::MidiPlayer;
+            app.add_midi_files_to_playlist(cli_midi_paths, true);
+            handled_cli_file = true;
+        }
+        if handled_cli_file {
+            app.prompt_resume_last_session = None;
+        }
+
+        Ok(app)
+    }
+
+    pub(crate) fn refresh_audio_devices(&mut self) {
+        self.asio_available = is_asio_available();
+        self.audio_output_devices =
+            enumerate_audio_output_devices(self.config.use_asio && self.asio_available);
+    }
+
+    pub(crate) fn switch_audio_output_config(
+        &mut self,
+        use_asio: bool,
+        target_name: Option<String>,
+        buffer_size: Option<u32>,
+    ) {
+        let prev_use_asio = self.active_audio_is_asio;
+        let prev_device = self.config.audio_output_device.clone();
+        let prev_buffer = self.config.audio_buffer_size;
+
+        // Drop the active CPAL stream first so the audio thread shuts down cleanly
+        let _ = self._audio_stream.take();
+        self.explorer_held_key = None;
+
+        match build_and_start_audio_stream(
+            use_asio,
+            target_name.as_deref(),
+            buffer_size,
+            &self.dsp,
+            &self.shared,
+        ) {
+            Ok((stream, sr, actual_name)) => {
+                self._audio_stream = Some(stream);
+                self.sample_rate = sr;
+                self.active_audio_device_name = Some(actual_name);
+                self.active_audio_is_asio = use_asio;
+                self.audio_device_error = None;
+                self.config.use_asio = use_asio;
+                self.config.audio_output_device = target_name;
+                self.config.audio_buffer_size = buffer_size;
+                self.audio_output_devices = enumerate_audio_output_devices(use_asio);
+                self.config.save();
+            }
+            Err(err_msg) => {
+                self.audio_device_error = Some(err_msg);
+                // Restore previous working audio stream (or Windows default fallback)
+                if let Ok((stream, sr, actual_name)) = build_and_start_audio_stream(
+                    prev_use_asio,
+                    prev_device.as_deref(),
+                    prev_buffer,
+                    &self.dsp,
+                    &self.shared,
+                ) {
+                    self._audio_stream = Some(stream);
+                    self.sample_rate = sr;
+                    self.active_audio_device_name = Some(actual_name);
+                    self.active_audio_is_asio = prev_use_asio;
+                } else if let Ok((stream, sr, actual_name)) =
+                    build_and_start_audio_stream(false, None, None, &self.dsp, &self.shared)
+                {
+                    self._audio_stream = Some(stream);
+                    self.sample_rate = sr;
+                    self.active_audio_device_name = Some(actual_name);
+                    self.active_audio_is_asio = false;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_midi_ports(&mut self, auto_connect_first: bool) {
+        self.midi_out_port_names = enumerate_midi_output_devices();
+        self.midi_port_names.clear();
+        if let Ok(mut midi_in) = MidiInput::new("RophSynthScan") {
+            midi_in.ignore(Ignore::None);
+            for p in midi_in.ports() {
+                if let Ok(name) = midi_in.port_name(&p) {
+                    self.midi_port_names.push(name);
+                }
+            }
+        }
+        if auto_connect_first && !self.midi_port_names.is_empty() {
+            self.connect_midi_port(0);
+        }
+    }
+
+    pub(crate) fn connect_midi_port(&mut self, port_idx: usize) {
+        self._midi_conn = None;
+        self.selected_midi_port = None;
+
+        let Ok(mut midi_in) = MidiInput::new("RophSynthIn") else {
+            return;
+        };
+        midi_in.ignore(Ignore::None);
+        let ports = midi_in.ports();
+        let Some(port) = ports.get(port_idx) else {
+            return;
+        };
+
+        let tx = self.midi_tx.clone();
+        let shared_ref = Arc::clone(&self.shared);
+
+        if let Ok(conn) = midi_in.connect(
+            port,
+            "RophSynthMidiPort",
+            move |_stamp, msg, _| {
+                // Ignore external MIDI hardware while a local MIDI file is playing or paused
+                if shared_ref.midi_playing.load(Ordering::Relaxed)
+                    || shared_ref.midi_paused.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                if msg.len() >= 2 {
+                    let status = msg[0];
+                    let status_hi = status & 0xF0;
+                    if status_hi >= 0x80 && status_hi <= 0xE0 {
+                        let now_ms = shared_ref.elapsed_ms();
+                        shared_ref
+                            .global_midi_activity_ms
+                            .store(now_ms, Ordering::Relaxed);
+                        let ch = (status & 0x0F) as usize;
+                        if ch < NUM_CHANNELS {
+                            shared_ref.channels[ch]
+                                .midi_activity_ms
+                                .store(now_ms, Ordering::Relaxed);
+                        }
+                        let _ = tx.send(IncomingMidiEvent {
+                            status,
+                            data1: msg[1],
+                            data2: if msg.len() >= 3 { msg[2] } else { 0 },
+                        });
+                    }
+                }
+            },
+            (),
+        ) {
+            self._midi_conn = Some(conn);
+            self.selected_midi_port = Some(port_idx);
+        }
+    }
+
+    pub(crate) fn load_global_sf2_from_path(&mut self, path: PathBuf) {
+        let Ok(file) = File::open(&path) else {
+            return;
+        };
+        let mut reader = BufReader::new(file);
+        if let Ok(sf2) = SoundFont::new(&mut reader) {
+            let arc_sf2 = Arc::new(sf2);
+            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+            let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
+                sf2: Arc::clone(&arc_sf2),
+            });
+
+            if self.explorer_sf2.is_none() || self.explorer_sf2_path == self.global_sf2_path {
+                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
+                self.explorer_sf2_path = Some(path.clone());
+                self.explorer_catalog = cat.clone();
+                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+                self.explorer_selected_patch = 0;
+                self.sync_audition_synth();
+            }
+
+            self.global_sf2 = Some(arc_sf2);
+            self.global_sf2_path = Some(path.clone());
+            self.global_sf2_catalog = cat;
+
+            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+            self.config.save();
+        }
+    }
+
+    pub(crate) fn load_channel_custom_sf2(&mut self, ch: usize, path: PathBuf) {
+        let Ok(file) = File::open(&path) else {
+            return;
+        };
+        let mut reader = BufReader::new(file);
+        if let Ok(sf2) = SoundFont::new(&mut reader) {
+            let arc_sf2 = Arc::new(sf2);
+            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
+                ch,
+                sf2: Some(Arc::clone(&arc_sf2)),
+            });
+            self.channel_custom_sf2[ch] = Some(arc_sf2);
+            self.channel_custom_sf2_path[ch] = Some(path.clone());
+            self.channel_custom_catalog[ch] = Some(cat);
+
+            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+            self.config.save();
+        }
+    }
+
+    pub(crate) fn revert_channel_custom_sf2(&mut self, ch: usize) {
+        self.channel_custom_sf2[ch] = None;
+        self.channel_custom_sf2_path[ch] = None;
+        self.channel_custom_catalog[ch] = None;
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::LoadChannelSf2 { ch, sf2: None });
+    }
+
+    pub(crate) fn assign_explorer_instrument_to_channel(&mut self, ch: usize) {
+        let Some(exp_sf2) = &self.explorer_sf2 else {
+            return;
+        };
+        let bank = self.explorer_selected_bank;
+        let patch = self.explorer_selected_patch;
+
+        if self.explorer_sf2_path != self.global_sf2_path {
+            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
+                ch,
+                sf2: Some(Arc::clone(exp_sf2)),
+            });
+            self.channel_custom_sf2[ch] = Some(Arc::clone(exp_sf2));
+            self.channel_custom_sf2_path[ch] = self.explorer_sf2_path.clone();
+            self.channel_custom_catalog[ch] = Some(self.explorer_catalog.clone());
+        } else if self.channel_custom_sf2[ch].is_some() {
+            self.revert_channel_custom_sf2(ch);
+        }
+
+        self.channel_locked_preset[ch] = Some((bank, patch));
+        let _ = self.audio_tx.send(AudioCmd::SetChannelLock {
+            ch,
+            lock: Some((bank, patch)),
+        });
+    }
+
+    pub(crate) fn release_channel_lock(&mut self, ch: usize) {
+        self.channel_locked_preset[ch] = None;
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::SetChannelLock { ch, lock: None });
+    }
+
+    pub(crate) fn locate_channel_instrument_in_explorer(&mut self, ch: usize) {
+        if let Some(custom_sf2) = &self.channel_custom_sf2[ch] {
+            self.explorer_sf2 = Some(Arc::clone(custom_sf2));
+            self.explorer_sf2_path = self.channel_custom_sf2_path[ch].clone();
+            self.explorer_catalog = self.channel_custom_catalog[ch]
+                .clone()
+                .unwrap_or_else(|| Sf2Catalog::from_soundfont(custom_sf2));
+        } else if let Some(global_sf2) = &self.global_sf2 {
+            self.explorer_sf2 = Some(Arc::clone(global_sf2));
+            self.explorer_sf2_path = self.global_sf2_path.clone();
+            self.explorer_catalog = self.global_sf2_catalog.clone();
+        } else {
+            return;
+        }
+
+        let (bank, patch) = if let Some(locked) = self.channel_locked_preset[ch] {
+            locked
+        } else if let Ok(bp) = self.shared.channel_bank_patch.lock() {
+            bp[ch]
+        } else {
+            (0, 0)
+        };
+
+        self.explorer_selected_bank = bank;
+        self.explorer_selected_patch = patch;
+        self.explorer_scroll_to_selected_frames = 3;
+        self.sync_audition_synth();
+        self.active_tab = ActiveTab::Sf2Explorer;
+    }
+
+    pub(crate) fn sync_audition_synth(&self) {
+        if let Some(sf2) = &self.explorer_sf2 {
+            let _ = self.audio_tx.send(AudioCmd::SetAuditionSf2 {
+                sf2: Arc::clone(sf2),
+                bank: self.explorer_selected_bank,
+                patch: self.explorer_selected_patch,
+            });
+        }
+    }
+
+    // ========================================================================
+    // MIDI FILE PLAYER & PLAYLIST HELPERS
+    // ========================================================================
+    pub(crate) fn has_midi_playback_output(&self) -> bool {
+        self.global_sf2.is_some() || self.shared.midi_out_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_midi_play_or_prompt(&mut self) {
+        if self.has_midi_playback_output() {
+            let _ = self.audio_tx.send(AudioCmd::MidiPlay);
+        } else {
+            self.prompt_missing_midi_output = true;
+            self.resume_play_after_output_prompt = true;
+        }
+    }
+
+    pub(crate) fn load_midi_at_playlist_index(&mut self, idx: usize, start_playback: bool) {
+        let Some(path) = self.midi_playlist.get(idx).cloned() else {
+            return;
+        };
+        match parse_standard_midi_file(&path) {
+            Ok(song) => {
+                let actually_play = if start_playback && !self.has_midi_playback_output() {
+                    self.prompt_missing_midi_output = true;
+                    self.resume_play_after_output_prompt = true;
+                    false
+                } else {
+                    start_playback
+                };
+                let arc_song = Arc::new(song);
+                self.midi_selected_idx = Some(idx);
+                self.midi_loaded_song = Some(Arc::clone(&arc_song));
+                let _ = self.audio_tx.send(AudioCmd::LoadMidiSong {
+                    song: arc_song,
+                    auto_play: actually_play,
+                });
+            }
+            Err(err) => {
+                show_windows_error_dialog("MIDI Load Error", &err);
+            }
+        }
+    }
+
+    pub(crate) fn add_midi_files_to_playlist(&mut self, paths: Vec<PathBuf>, select_and_play_first: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        AppConfig::populate_dir_if_empty(&mut self.config.last_midi_dir, &paths[0]);
+        self.config.save();
+
+        let mut first_added_idx = None;
+        for p in paths {
+            if let Some(existing_idx) = self.midi_playlist.iter().position(|x| x == &p) {
+                if first_added_idx.is_none() {
+                    first_added_idx = Some(existing_idx);
+                }
+            } else {
+                let new_idx = self.midi_playlist.len();
+                self.midi_playlist.push(p);
+                if first_added_idx.is_none() {
+                    first_added_idx = Some(new_idx);
+                }
+            }
+        }
+
+        if let Some(idx) = first_added_idx {
+            if select_and_play_first || self.midi_loaded_song.is_none() {
+                self.load_midi_at_playlist_index(idx, select_and_play_first);
+            }
+        }
+    }
+
+    pub(crate) fn next_shuffle_index(&mut self, current: usize, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        self.shuffle_rng_state = self
+            .shuffle_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let candidate = ((self.shuffle_rng_state >> 32) as usize) % len;
+        if candidate == current {
+            (current + 1) % len
+        } else {
+            candidate
+        }
+    }
+
+    pub(crate) fn advance_playlist_next(&mut self, auto_triggered: bool) {
+        let len = self.midi_playlist.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.midi_selected_idx.unwrap_or(0);
+
+        if auto_triggered && self.midi_repeat_mode == RepeatMode::Song {
+            self.load_midi_at_playlist_index(cur, true);
+            return;
+        }
+
+        let next_idx = if self.midi_shuffle {
+            Some(self.next_shuffle_index(cur, len))
+        } else if cur + 1 < len {
+            Some(cur + 1)
+        } else if self.midi_repeat_mode == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        };
+
+        if let Some(target) = next_idx {
+            let should_play = if auto_triggered {
+                self.midi_autoplay
+            } else {
+                self.shared.midi_playing.load(Ordering::Relaxed)
+            };
+            self.load_midi_at_playlist_index(target, should_play);
+        }
+    }
+
+    pub(crate) fn advance_playlist_prev(&mut self) {
+        let len = self.midi_playlist.len();
+        if len == 0 {
+            return;
+        }
+        let pos = bits_to_f64(self.shared.midi_pos_sec_bits.load(Ordering::Relaxed));
+        if pos > 3.0 {
+            let _ = self.audio_tx.send(AudioCmd::MidiSeek { target_sec: 0.0 });
+            return;
+        }
+        let cur = self.midi_selected_idx.unwrap_or(0);
+        let prev_idx = if cur > 0 { cur - 1 } else { len - 1 };
+        let was_playing = self.shared.midi_playing.load(Ordering::Relaxed);
+        self.load_midi_at_playlist_index(prev_idx, was_playing);
+    }
+
+    // ========================================================================
+    // SAFE VST2 TEARDOWN & UNLOADING ON MAIN UI/WIN32 THREAD
+    // ========================================================================
+    pub(crate) fn unload_channel_vst(&mut self, ch: usize, slot_id: u64) {
+        self.vst_gui_manager.destroy_slot_editor(slot_id);
+
+        let (tx, rx) = unbounded();
+        let _ = self.audio_tx.send(AudioCmd::DetachChannelVst {
+            ch,
+            slot_id,
+            reply: tx,
+        });
+        if let Ok(Some(slot)) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            slot.shutdown_and_drop();
+        }
+    }
+
+    pub(crate) fn unload_all_channel_vsts(&mut self, ch: usize) {
+        for old in self.channel_vst_ui[ch].drain(..) {
+            self.vst_gui_manager.destroy_slot_editor(old.id);
+        }
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::DetachAllChannelVsts { ch, reply: tx });
+        if let Ok(slots) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            for slot in slots {
+                slot.shutdown_and_drop();
+            }
+        }
+    }
+
+    pub(crate) fn unload_master_vst(&mut self, slot_id: u64) {
+        self.vst_gui_manager.destroy_slot_editor(slot_id);
+
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::DetachMasterVst { slot_id, reply: tx });
+        if let Ok(Some(slot)) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            slot.shutdown_and_drop();
+        }
+    }
+
+    pub(crate) fn unload_all_master_vsts(&mut self) {
+        for old in self.master_vst_ui.drain(..) {
+            self.vst_gui_manager.destroy_slot_editor(old.id);
+        }
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::DetachAllMasterVsts { reply: tx });
+        if let Ok(slots) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            for slot in slots {
+                slot.shutdown_and_drop();
+            }
+        }
+    }
+
+    // ========================================================================
+    // VST2 STATE CAPTURE & COPY-TO-CHANNEL HELPER
+    // ========================================================================
+    pub(crate) fn request_channel_vst_state(&self, ch: usize, slot_id: u64) -> Option<VstCapturedState> {
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::CaptureChannelVstState { ch, slot_id, reply: tx });
+        rx.recv_timeout(std::time::Duration::from_millis(250))
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn request_master_vst_state(&self, slot_id: u64) -> Option<VstCapturedState> {
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::CaptureMasterVstState { slot_id, reply: tx });
+        rx.recv_timeout(std::time::Duration::from_millis(250))
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn copy_vst_to_channel(
+        &mut self,
+        src_info: &UiVstInfo,
+        captured_state: Option<VstCapturedState>,
+        target_ch: usize,
+    ) {
+        if target_ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Some(existing) = self.channel_vst_ui[target_ch]
+            .iter()
+            .find(|v| v.dll_path == src_info.dll_path || v.name == src_info.name)
+            .cloned()
+        {
+            existing
+                .bypassed
+                .store(src_info.bypassed.load(Ordering::Relaxed), Ordering::Relaxed);
+            if let Some(st) = captured_state {
+                let _ = self.audio_tx.send(AudioCmd::ApplyChannelVstState {
+                    ch: target_ch,
+                    slot_id: existing.id,
+                    state: st,
+                });
+            }
+            return;
+        }
+
+        let id = self.next_vst_id;
+        self.next_vst_id += 1;
+        let byp = Arc::new(AtomicBool::new(src_info.bypassed.load(Ordering::Relaxed)));
+        match TrackVstSlot::load(id, &src_info.dll_path, self.sample_rate, Arc::clone(&byp)) {
+            Ok((mut slot, editor_opt)) => {
+                if let Some(st) = captured_state {
+                    slot.apply_state(&st);
+                }
+                let name = slot.name.clone();
+                if let Some(ed) = editor_opt {
+                    self.vst_gui_manager.register_editor(id, name.clone(), ed);
+                }
+                self.channel_vst_ui[target_ch].push(UiVstInfo {
+                    id,
+                    name,
+                    dll_path: src_info.dll_path.clone(),
+                    bypassed: byp,
+                });
+                let _ = self
+                    .audio_tx
+                    .send(AudioCmd::AddChannelVst { ch: target_ch, slot });
+            }
+            Err(err) => {
+                show_windows_error_dialog("VST2 Copy Error", &err);
+            }
+        }
+    }
+
+    pub(crate) fn load_explorer_sf2_from_path(&mut self, path: PathBuf) {
+        if let Ok(file) = File::open(&path) {
+            let mut reader = BufReader::new(file);
+            if let Ok(sf2) = SoundFont::new(&mut reader) {
+                let arc_sf2 = Arc::new(sf2);
+                let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
+                self.explorer_sf2_path = Some(path.clone());
+                self.explorer_catalog = cat.clone();
+                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+                self.explorer_selected_patch = 0;
+                self.explorer_scroll_to_selected_frames = 3;
+                self.sync_audition_synth();
+
+                AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+                self.config.save();
+            }
+        }
+    }
+
+    pub(crate) fn load_channel_vst_from_path(
+        &mut self,
+        ch: usize,
+        path: PathBuf,
+        silent_on_reject: bool,
+    ) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Err(err) = verify_static_vst2_dll(&path) {
+            if !silent_on_reject {
+                show_windows_error_dialog("VST2 Load Error", &err);
+            }
+            return;
+        }
+        let id = self.next_vst_id;
+        self.next_vst_id += 1;
+        let byp = Arc::new(AtomicBool::new(false));
+        match TrackVstSlot::load(id, &path, self.sample_rate, Arc::clone(&byp)) {
+            Ok((slot, editor_opt)) => {
+                let name = slot.name.clone();
+                if let Some(ed) = editor_opt {
+                    self.vst_gui_manager.register_editor(id, name.clone(), ed);
+                }
+                self.channel_vst_ui[ch].push(UiVstInfo {
+                    id,
+                    name,
+                    dll_path: path.clone(),
+                    bypassed: byp,
+                });
+                let _ = self.audio_tx.send(AudioCmd::AddChannelVst { ch, slot });
+                AppConfig::populate_dir_if_empty(&mut self.config.last_vst_dir, &path);
+                self.config.save();
+            }
+            Err(err) => {
+                if !silent_on_reject {
+                    show_windows_error_dialog("VST2 Load Error", &err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_master_vst_from_path(&mut self, path: PathBuf, silent_on_reject: bool) {
+        if let Err(err) = verify_static_vst2_dll(&path) {
+            if !silent_on_reject {
+                show_windows_error_dialog("VST2 Load Error", &err);
+            }
+            return;
+        }
+        let id = self.next_vst_id;
+        self.next_vst_id += 1;
+        let byp = Arc::new(AtomicBool::new(false));
+        match TrackVstSlot::load(id, &path, self.sample_rate, Arc::clone(&byp)) {
+            Ok((slot, editor_opt)) => {
+                let name = slot.name.clone();
+                if let Some(ed) = editor_opt {
+                    self.vst_gui_manager.register_editor(id, name.clone(), ed);
+                }
+                self.master_vst_ui.push(UiVstInfo {
+                    id,
+                    name,
+                    dll_path: path.clone(),
+                    bypassed: byp,
+                });
+                let _ = self.audio_tx.send(AudioCmd::AddMasterVst { slot });
+                AppConfig::populate_dir_if_empty(&mut self.config.last_vst_dir, &path);
+                self.config.save();
+            }
+            Err(err) => {
+                if !silent_on_reject {
+                    show_windows_error_dialog("VST2 Load Error", &err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_reverb_preset_from_path(&mut self, ch: usize, path: PathBuf) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Ok(txt) = fs::read_to_string(&path) {
+            if let Ok(pr) = serde_json::from_str::<ReverbPresetData>(&txt) {
+                let c = &self.shared.channels[ch];
+                c.reverb_algo.store(pr.reverb_algo, Ordering::Relaxed);
+                c.reverb_mix
+                    .store(f32_to_bits(pr.reverb_mix), Ordering::Relaxed);
+                c.reverb_dry_db
+                    .store(f32_to_bits(pr.reverb_dry_db), Ordering::Relaxed);
+                c.reverb_size
+                    .store(f32_to_bits(pr.reverb_size), Ordering::Relaxed);
+                c.reverb_width
+                    .store(f32_to_bits(pr.reverb_width), Ordering::Relaxed);
+                c.reverb_damp
+                    .store(f32_to_bits(pr.reverb_damp), Ordering::Relaxed);
+                c.reverb_feedback
+                    .store(f32_to_bits(pr.reverb_feedback), Ordering::Relaxed);
+                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+                self.config.save();
+            }
+        }
+    }
+
+    pub(crate) fn load_eq_preset_from_path(&mut self, ch: usize, path: PathBuf) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Ok(txt) = fs::read_to_string(&path) {
+            if let Ok(pr) = serde_json::from_str::<EqPresetData>(&txt) {
+                let c = &self.shared.channels[ch];
+                c.eq_preamp_db
+                    .store(f32_to_bits(pr.eq_preamp_db), Ordering::Relaxed);
+                for b in 0..12 {
+                    let g = pr.eq_bands_db.get(b).copied().unwrap_or(0.0);
+                    c.eq_bands_db[b].store(f32_to_bits(g), Ordering::Relaxed);
+                }
+                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+                self.config.save();
+            }
+        }
+    }
+
+    fn vst_preset_matches_slot(info: &UiVstInfo, pr: &VstPresetFileData) -> bool {
+        if info.name.eq_ignore_ascii_case(&pr.vst_name) {
+            return true;
+        }
+        if let Some(dp) = &pr.dll_path {
+            let preset_fname = Path::new(dp).file_name().and_then(|s| s.to_str());
+            let slot_fname = info.dll_path.file_name().and_then(|s| s.to_str());
+            if let (Some(a), Some(b)) = (preset_fname, slot_fname) {
+                if a.eq_ignore_ascii_case(b) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn load_channel_vst_preset_from_path(
+        &mut self,
+        ch: usize,
+        slot_idx_opt: Option<usize>,
+        path: PathBuf,
+    ) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        let Ok(txt) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(pr) = serde_json::from_str::<VstPresetFileData>(&txt) else {
+            return;
+        };
+
+        let target_info = if let Some(idx) = slot_idx_opt {
+            self.channel_vst_ui[ch]
+                .get(idx)
+                .filter(|info| Self::vst_preset_matches_slot(info, &pr))
+                .cloned()
+        } else {
+            self.channel_vst_ui[ch]
+                .iter()
+                .find(|info| Self::vst_preset_matches_slot(info, &pr))
+                .cloned()
+        };
+
+        let Some(info) = target_info else {
+            show_windows_error_dialog(
+                "VST2 Preset Mismatch",
+                &format!(
+                    "Preset '{}' does not match the target VST2 slot on Channel {:02}.",
+                    pr.vst_name,
+                    ch + 1
+                ),
+            );
+            return;
+        };
+
+        let _ = self.audio_tx.send(AudioCmd::ApplyChannelVstState {
+            ch,
+            slot_id: info.id,
+            state: pr.state,
+        });
+        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+        self.config.save();
+    }
+
+    pub(crate) fn load_master_vst_preset_from_path(
+        &mut self,
+        slot_idx_opt: Option<usize>,
+        path: PathBuf,
+    ) {
+        let Ok(txt) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(pr) = serde_json::from_str::<VstPresetFileData>(&txt) else {
+            return;
+        };
+
+        let target_info = if let Some(idx) = slot_idx_opt {
+            self.master_vst_ui
+                .get(idx)
+                .filter(|info| Self::vst_preset_matches_slot(info, &pr))
+                .cloned()
+        } else {
+            self.master_vst_ui
+                .iter()
+                .find(|info| Self::vst_preset_matches_slot(info, &pr))
+                .cloned()
+        };
+
+        let Some(info) = target_info else {
+            show_windows_error_dialog(
+                "VST2 Preset Mismatch",
+                &format!(
+                    "Preset '{}' does not match the target Master VST2 slot.",
+                    pr.vst_name
+                ),
+            );
+            return;
+        };
+
+        let _ = self.audio_tx.send(AudioCmd::ApplyMasterVstState {
+            slot_id: info.id,
+            state: pr.state,
+        });
+        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+        self.config.save();
+    }
+
+    // ========================================================================
+    // DEFERRED FILE DIALOG EXECUTION (OUTSIDE EGUI RENDER PASS)
+    // ========================================================================
+    pub(crate) fn process_pending_file_dialog(&mut self) {
+        let Some(req) = self.pending_file_dialog.take() else {
+            return;
+        };
+
+        match req {
+            PendingFileDialog::LoadGlobalSf2 => {
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                if let Some(dir) = &self.config.last_sf2_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.pick_file() {
+                    self.load_global_sf2_from_path(path);
+                }
+                if self.resume_play_after_output_prompt {
+                    self.resume_play_after_output_prompt = false;
+                    if self.global_sf2.is_some() && self.midi_loaded_song.is_some() {
+                        let _ = self.audio_tx.send(AudioCmd::MidiPlay);
+                    }
+                }
+            }
+            PendingFileDialog::LoadChannelSf2 { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                if let Some(dir) = &self.config.last_sf2_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.pick_file() {
+                    self.load_channel_custom_sf2(ch, path);
+                }
+            }
+            PendingFileDialog::BrowseExplorerSf2 => {
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                if let Some(dir) = &self.config.last_sf2_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.pick_file() {
+                    self.load_explorer_sf2_from_path(path);
+                }
+            }
+            PendingFileDialog::OpenMidiFile => {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("MIDI & TabIt Files", &["mid", "midi", "tbt"]);
+                if let Some(dir) = &self.config.last_midi_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.pick_file() {
+                    self.add_midi_files_to_playlist(vec![path], true);
+                }
+            }
+            PendingFileDialog::AddMidiPlaylistFiles => {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("MIDI & TabIt Files", &["mid", "midi", "tbt"]);
+                if let Some(dir) = &self.config.last_midi_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(paths) = dlg.pick_files() {
+                    self.add_midi_files_to_playlist(paths, false);
+                }
+            }
+            PendingFileDialog::SaveSession => {
+                let mut dlg = rfd::FileDialog::new().add_filter("rSynth Session", &["json"]);
+                if let Some(dir) = &self.config.last_session_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.save_file() {
+                    self.save_session_to_path(path);
+                }
+            }
+            PendingFileDialog::LoadSession => {
+                let mut dlg = rfd::FileDialog::new().add_filter("rSynth Session", &["json"]);
+                if let Some(dir) = &self.config.last_session_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(path) = dlg.pick_file() {
+                    self.load_session_from_path(path);
+                }
+            }
+            PendingFileDialog::StopRecordingSaveAs => {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("24-bit WAV", &["wav"])
+                    .set_file_name("rSynth_Recording.wav");
+                if let Some(dir) = &self.config.last_rec_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                let save_to = dlg.save_file();
+                if let Some(ref p) = save_to {
+                    AppConfig::populate_dir_if_empty(&mut self.config.last_rec_dir, p);
+                    self.config.save();
+                }
+                let _ = self
+                    .audio_tx
+                    .send(AudioCmd::StopRecording { save_to });
+                self.active_temp_rec_path = None;
+            }
+            PendingFileDialog::AddChannelVst { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("VST2 Plugin", &["dll"]);
+                if let Some(dir) = &self.config.last_vst_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_channel_vst_from_path(ch, p, false);
+                }
+            }
+            PendingFileDialog::AddMasterVst => {
+                let mut dlg = rfd::FileDialog::new().add_filter("VST2 Plugin", &["dll"]);
+                if let Some(dir) = &self.config.last_vst_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_master_vst_from_path(p, false);
+                }
+            }
+            PendingFileDialog::SaveReverb { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("Reverb Preset", &["reverb.json"]);
+                if let Some(dir) = &self.config.last_fx_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(raw_p) = dlg.save_file() {
+                    let p = ensure_compound_extension(raw_p, ".reverb.json");
+                    let c = &self.shared.channels[ch];
+                    let preset = ReverbPresetData {
+                        reverb_algo: c.reverb_algo.load(Ordering::Relaxed),
+                        reverb_mix: bits_to_f32(c.reverb_mix.load(Ordering::Relaxed)),
+                        reverb_dry_db: bits_to_f32(c.reverb_dry_db.load(Ordering::Relaxed)),
+                        reverb_size: bits_to_f32(c.reverb_size.load(Ordering::Relaxed)),
+                        reverb_width: bits_to_f32(c.reverb_width.load(Ordering::Relaxed)),
+                        reverb_damp: bits_to_f32(c.reverb_damp.load(Ordering::Relaxed)),
+                        reverb_feedback: bits_to_f32(c.reverb_feedback.load(Ordering::Relaxed)),
+                    };
+                    if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                        let _ = fs::write(&p, json);
+                        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                        self.config.save();
+                    }
+                }
+            }
+            PendingFileDialog::LoadReverb { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("Reverb Preset", &["reverb.json"]);
+                if let Some(dir) = &self.config.last_fx_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_reverb_preset_from_path(ch, p);
+                }
+            }
+            PendingFileDialog::SaveEq { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("EQ Preset", &["eq.json"]);
+                if let Some(dir) = &self.config.last_fx_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(raw_p) = dlg.save_file() {
+                    let p = ensure_compound_extension(raw_p, ".eq.json");
+                    let c = &self.shared.channels[ch];
+                    let pre_db = bits_to_f32(c.eq_preamp_db.load(Ordering::Relaxed));
+                    let bands: Vec<f32> = (0..12)
+                        .map(|b| bits_to_f32(c.eq_bands_db[b].load(Ordering::Relaxed)))
+                        .collect();
+                    let preset = EqPresetData {
+                        eq_preamp_db: pre_db,
+                        eq_bands_db: bands,
+                    };
+                    if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                        let _ = fs::write(&p, json);
+                        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                        self.config.save();
+                    }
+                }
+            }
+            PendingFileDialog::LoadEq { ch } => {
+                let mut dlg = rfd::FileDialog::new().add_filter("EQ Preset", &["eq.json"]);
+                if let Some(dir) = &self.config.last_fx_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_eq_preset_from_path(ch, p);
+                }
+            }
+            PendingFileDialog::SaveChannelVstPreset { ch, slot_idx } => {
+                if let Some(info) = self.channel_vst_ui[ch].get(slot_idx).cloned() {
+                    if let Some(st) = self.request_channel_vst_state(ch, info.id) {
+                        let safe_vst = sanitize_filename_component(&info.name);
+                        let suffix = format!(".{}.vst.json", safe_vst);
+                        let default_fname = format!("Preset{}", suffix);
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter(&format!("{} Preset", info.name), &["vst.json"])
+                            .set_file_name(&default_fname);
+                        if let Some(dir) = &self.config.last_fx_dir {
+                            if !dir.trim().is_empty() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(raw_p) = dlg.save_file() {
+                            let p = ensure_compound_extension(raw_p, &suffix);
+                            let preset = VstPresetFileData {
+                                vst_name: info.name.clone(),
+                                dll_path: Some(info.dll_path.to_string_lossy().to_string()),
+                                state: st,
+                            };
+                            if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                                let _ = fs::write(&p, json);
+                                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                                self.config.save();
+                            }
+                        }
+                    }
+                }
+            }
+            PendingFileDialog::LoadChannelVstPreset { ch, slot_idx } => {
+                if let Some(info) = self.channel_vst_ui[ch].get(slot_idx).cloned() {
+                    let safe_vst = sanitize_filename_component(&info.name);
+                    let specific_ext = format!("{}.vst.json", safe_vst);
+                    let mut dlg = rfd::FileDialog::new().add_filter(
+                        &format!("{} Preset (*{})", info.name, specific_ext),
+                        &[specific_ext.as_str()],
+                    );
+                    if let Some(dir) = &self.config.last_fx_dir {
+                        if !dir.trim().is_empty() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    if let Some(p) = dlg.pick_file() {
+                        self.load_channel_vst_preset_from_path(ch, Some(slot_idx), p);
+                    }
+                }
+            }
+            PendingFileDialog::SaveMasterVstPreset { slot_idx } => {
+                if let Some(info) = self.master_vst_ui.get(slot_idx).cloned() {
+                    if let Some(st) = self.request_master_vst_state(info.id) {
+                        let safe_vst = sanitize_filename_component(&info.name);
+                        let suffix = format!(".{}.vst.json", safe_vst);
+                        let default_fname = format!("Preset{}", suffix);
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter(&format!("{} Preset", info.name), &["vst.json"])
+                            .set_file_name(&default_fname);
+                        if let Some(dir) = &self.config.last_fx_dir {
+                            if !dir.trim().is_empty() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(raw_p) = dlg.save_file() {
+                            let p = ensure_compound_extension(raw_p, &suffix);
+                            let preset = VstPresetFileData {
+                                vst_name: info.name.clone(),
+                                dll_path: Some(info.dll_path.to_string_lossy().to_string()),
+                                state: st,
+                            };
+                            if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                                let _ = fs::write(&p, json);
+                                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                                self.config.save();
+                            }
+                        }
+                    }
+                }
+            }
+            PendingFileDialog::LoadMasterVstPreset { slot_idx } => {
+                if let Some(info) = self.master_vst_ui.get(slot_idx).cloned() {
+                    let safe_vst = sanitize_filename_component(&info.name);
+                    let specific_ext = format!("{}.vst.json", safe_vst);
+                    let mut dlg = rfd::FileDialog::new().add_filter(
+                        &format!("{} Preset (*{})", info.name, specific_ext),
+                        &[specific_ext.as_str()],
+                    );
+                    if let Some(dir) = &self.config.last_fx_dir {
+                        if !dir.trim().is_empty() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    if let Some(p) = dlg.pick_file() {
+                        self.load_master_vst_preset_from_path(Some(slot_idx), p);
+                    }
+                }
+            }
+            PendingFileDialog::BrowseConfigDir { target } => {
+                let current_val = match target {
+                    ConfigDirTarget::Sf2 => self.config.last_sf2_dir.clone(),
+                    ConfigDirTarget::Midi => self.config.last_midi_dir.clone(),
+                    ConfigDirTarget::Vst => self.config.last_vst_dir.clone(),
+                    ConfigDirTarget::Fx => self.config.last_fx_dir.clone(),
+                    ConfigDirTarget::Session => self.config.last_session_dir.clone(),
+                    ConfigDirTarget::Rec => self.config.last_rec_dir.clone(),
+                };
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(dir) = current_val {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir.trim());
+                    }
+                }
+                if let Some(folder) = dlg.pick_folder() {
+                    let s = Some(folder.to_string_lossy().to_string());
+                    match target {
+                        ConfigDirTarget::Sf2 => self.config.last_sf2_dir = s,
+                        ConfigDirTarget::Midi => self.config.last_midi_dir = s,
+                        ConfigDirTarget::Vst => self.config.last_vst_dir = s,
+                        ConfigDirTarget::Fx => self.config.last_fx_dir = s,
+                        ConfigDirTarget::Session => self.config.last_session_dir = s,
+                        ConfigDirTarget::Rec => self.config.last_rec_dir = s,
+                    }
+                    self.config.save();
+                }
+            }
+            PendingFileDialog::ExportTbtToMidi { source_path } => {
+                let stem = source_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("converted");
+                let default_name = format!("{}.mid", stem);
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("Standard MIDI File", &["mid"])
+                    .set_file_name(&default_name);
+                if let Some(parent) = source_path.parent().filter(|p| p.exists()) {
+                    dlg = dlg.set_directory(parent);
+                } else if let Some(dir) = &self.config.last_midi_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(mut out_path) = dlg.save_file() {
+                    if out_path.extension().is_none() {
+                        out_path.set_extension("mid");
+                    }
+                    match fs::read(&source_path) {
+                        Ok(raw) => match tbt::tbt_to_midi_bytes(&raw) {
+                            Ok(midi_bytes) => {
+                                if let Err(e) = fs::write(&out_path, midi_bytes) {
+                                    show_windows_error_dialog(
+                                        "TabIt Export Error",
+                                        &format!("Failed to write MIDI file: {}", e),
+                                    );
+                                } else {
+                                    AppConfig::populate_dir_if_empty(
+                                        &mut self.config.last_midi_dir,
+                                        &out_path,
+                                    );
+                                    self.config.save();
+                                }
+                            }
+                            Err(err) => {
+                                show_windows_error_dialog("TabIt Export Error", &err);
+                            }
+                        },
+                        Err(e) => {
+                            show_windows_error_dialog(
+                                "TabIt Export Error",
+                                &format!("Failed to read .tbt file: {}", e),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for RophSynthApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.vst_gui_manager.pump_idle();
+
+        // Check if the MIDI File Sequencer reached the end of the current song
+        let finish_count = self
+            .shared
+            .midi_song_finished_count
+            .load(Ordering::Relaxed);
+        if finish_count != self.last_observed_song_finish_count {
+            self.last_observed_song_finish_count = finish_count;
+            self.advance_playlist_next(true);
+        }
+
+        if self.config.autosave_enabled
+            && self.config.autosave_minutes > 0
+            && self.prompt_restore_autosave.is_none()
+        {
+            let interval_secs = (self.config.autosave_minutes as u64) * 60;
+            if self.last_autosave_tick.elapsed().as_secs() >= interval_secs {
+                self.last_autosave_tick = Instant::now();
+                self.write_autosave_file(true);
+            }
+        }
+
+        let title = if let Some(s_name) = &self.session_name {
+            format!("rSynth {} - {}", APP_VERSION, s_name)
+        } else {
+            format!("rSynth {}", APP_VERSION)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
+            if self.session_path.is_some() && self.has_unsaved_session_changes() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.prompt_unsaved_exit = true;
+            } else {
+                self.allow_close_now = true;
+            }
+        }
+
+        self.drop_zones = UiDropZones::default();
+
+        self.render_top_bar(ctx);
+
+        match self.active_tab {
+            ActiveTab::Mixer => self.render_mixer_tab(ctx),
+            ActiveTab::Sf2Explorer => self.render_sf2_explorer_tab(ctx),
+            ActiveTab::MidiPlayer => self.render_midi_player_tab(ctx),
+        }
+
+        self.render_popups(ctx);
+        self.render_drag_and_drop_overlay(ctx);
+        self.handle_dropped_files(ctx);
+
+        self.process_pending_file_dialog();
+
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.shared.is_recording.load(Ordering::Relaxed) {
+            let _ = self
+                .audio_tx
+                .send(AudioCmd::StopRecording { save_to: None });
+        }
+
+        for ch in 0..NUM_CHANNELS {
+            self.unload_all_channel_vsts(ch);
+        }
+        self.unload_all_master_vsts();
+
+        let _ = self.midi_out_tx.send(MidiOutCmd::Close);
+
+        self.clear_autosave_dirty_flag();
+
+        if let Some(p) = &self.session_path {
+            self.config.last_session_path = Some(p.to_string_lossy().to_string());
+        } else {
+            self.config.last_session_path = None;
+        }
+        self.config.save();
+    }
+}
+
+// ============================================================================
+// ENTRY POINT
+// ============================================================================
+fn main() {
+    install_panic_hook();
+
+    let icon = build_app_icon();
+    let app_title = format!("rSynth {}", APP_VERSION);
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(&app_title)
+            .with_inner_size([972.0, 655.0])
+            .with_min_inner_size([972.0, 655.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    let run_res = eframe::run_native(
+        &app_title,
+        native_options,
+        Box::new(|_cc| match RophSynthApp::new() {
+            Ok(app) => Ok(Box::new(app)),
+            Err(err_msg) => {
+                show_windows_error_dialog("rSynth Startup Error", &err_msg);
+                std::process::exit(1);
+            }
+        }),
+    );
+
+    if let Err(e) = run_res {
+        show_windows_error_dialog(
+            "rSynth Window Error",
+            &format!("Failed to start graphics window: {}", e),
+        );
+    }
+}
