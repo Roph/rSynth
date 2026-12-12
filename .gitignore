@@ -4,6 +4,7 @@
 # Only allow these files and folders
 !.gitignore
 !Cargo.toml
+!README.md
 !build.rs
 !src/
 !assets/
