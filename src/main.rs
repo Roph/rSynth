@@ -4,6 +4,7 @@ mod audio_io;
 mod config;
 mod dsp;
 mod midi_engine;
+mod pipe_link; // rSynth "Direct Link" named-pipe MIDI server (vendored from Rabit)
 mod session;
 mod tbt;
 mod ui;
@@ -130,6 +131,60 @@ impl RophSynthApp {
         let shared = Arc::new(SharedMixerState::new(&config));
         let (audio_tx, audio_rx) = unbounded::<AudioCmd>();
         let (midi_tx, midi_rx) = unbounded::<IncomingMidiEvent>();
+
+        // rSynth "Direct Link" (Windows): listen for live MIDI from the Rabit tab
+        // editor on the \\.\pipe\rsynth-midi named pipe. Decoded messages join the
+        // same IncomingMidiEvent channel the hardware MIDI port feeds, so dispatch,
+        // recording, activity LEDs and file-playback gating all work unchanged.
+        // Protocol spec: RSYNTH_DIRECT_LINK.md in the Rabit repo; pipe_link.rs is
+        // vendored from there — keep the two copies in sync. On non-Windows hosts
+        // this is a no-op (Rabit's client is Windows-only too).
+        #[cfg(windows)]
+        {
+            let pipe_tx = midi_tx.clone();
+            let pipe_shared = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("rsynth-direct-link".to_string())
+                .spawn(move || {
+                    // Same filtering and activity stamping as the hardware MIDI port
+                    // callback in connect_midi_port().
+                    let on_message = move |msg: &[u8]| {
+                        if pipe_shared.midi_playing.load(Ordering::Relaxed)
+                            || pipe_shared.midi_paused.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        if msg.len() >= 2 {
+                            let status = msg[0];
+                            let status_hi = status & 0xF0;
+                            if status_hi >= 0x80 && status_hi <= 0xE0 {
+                                let now_ms = pipe_shared.elapsed_ms();
+                                pipe_shared
+                                    .global_midi_activity_ms
+                                    .store(now_ms, Ordering::Relaxed);
+                                let ch = (status & 0x0F) as usize;
+                                if ch < NUM_CHANNELS {
+                                    pipe_shared.channels[ch]
+                                        .midi_activity_ms
+                                        .store(now_ms, Ordering::Relaxed);
+                                    let _ = pipe_tx.send(IncomingMidiEvent {
+                                        status,
+                                        data1: msg[1],
+                                        data2: if msg.len() >= 3 { msg[2] } else { 0 },
+                                    });
+                                }
+                            }
+                        }
+                    };
+                    if let Err(e) = pipe_link::server::run(pipe_link::PIPE_NAME, on_message) {
+                        eprintln!("rSynth Direct Link server stopped: {e}");
+                    }
+                });
+            if handle.is_err() {
+                eprintln!("could not start the rSynth Direct Link server thread");
+            }
+        }
+
         let midi_out_tx = spawn_midi_out_worker(Arc::clone(&shared));
         if config.midi_output_device.is_some() {
             let _ = midi_out_tx.send(MidiOutCmd::SetDevice(config.midi_output_device.clone()));

@@ -36,6 +36,7 @@
   - Live **16-track note LED piano visualizer**, made in homage to Vanbasco’s Karaoke Player’s MIDI display.
   - Tabit to MIDI file conversion is supported; right-click any `.tbt` in the playlist.
   - Synth bypass: use rSynth entirely as just a standalone MIDI/TabIt player and route the output to your own MIDI software/device.
+  - **rSynth Direct Link**: live MIDI from the Rabit tab editor over a Windows named pipe (`\\.\pipe\rsynth-midi`) — no virtual cable needed. Pipe input behaves like any hardware MIDI port (activity LEDs, recording, and ignored while a playlist file is playing).
 - **Audio I/O, Recording & Workflow**
   - **WASAPI** and **ASIO** audio output. Built-in ear-bleeding protection when switching devices; queued SMF events are flushed rather than all played at once. *(ask me how I know...)*
   - **24-bit stereo WAV recording** with optional simultaneous capture of live external MIDI input to a matching `.mid` file.
