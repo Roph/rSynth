@@ -17,7 +17,11 @@ impl RophSynthApp {
     // ========================================================================
     // CUSTOM HARDWARE MIXER WIDGETS
     // ========================================================================
-    pub(crate) fn draw_rotary_knob(ui: &mut egui::Ui, value: &mut f32, default_val: f32) -> bool {
+    pub(crate) fn draw_rotary_knob(
+        ui: &mut egui::Ui,
+        value: &mut f32,
+        default_val: f32,
+    ) -> (bool, egui::Response) {
         let size = Vec2::new(26.0, 26.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let mut changed = false;
@@ -25,7 +29,7 @@ impl RophSynthApp {
         if response.double_clicked() {
             *value = default_val;
             changed = true;
-        } else if response.dragged() {
+        } else if response.dragged_by(egui::PointerButton::Primary) {
             let delta = -response.drag_delta().y * 0.012;
             *value = (*value + delta).clamp(-1.0, 1.0);
             changed = true;
@@ -54,7 +58,7 @@ impl RophSynthApp {
             painter.line_segment([p1, p2], Stroke::new(2.0_f32, Color32::from_rgb(24, 26, 30)));
         }
 
-        changed
+        (changed, response)
     }
 
     pub(crate) fn draw_fx_module_dial(
@@ -525,7 +529,7 @@ impl RophSynthApp {
         atomics: &ChannelAtomics,
         post_fader: bool,
         show_db_ticks: bool,
-    ) {
+    ) -> egui::Response {
         let strip_w = if show_db_ticks { 104.0 } else { 88.0 };
         let widget_h = 186.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, widget_h), Sense::hover());
@@ -688,7 +692,7 @@ impl RophSynthApp {
                 .fader_r_db
                 .store(f32_to_bits(db_r), Ordering::Relaxed);
         } else {
-            if resp_l.dragged() {
+            if resp_l.dragged_by(egui::PointerButton::Primary) {
                 if let Some(pos) = resp_l.interact_pointer_pos() {
                     let norm = 1.0 - ((pos.y - top_y) / fader_track_h).clamp(0.0, 1.0);
                     let new_db = fader_norm_to_db(norm);
@@ -705,7 +709,7 @@ impl RophSynthApp {
                     }
                 }
             }
-            if resp_r.dragged() {
+            if resp_r.dragged_by(egui::PointerButton::Primary) {
                 if let Some(pos) = resp_r.interact_pointer_pos() {
                     let norm = 1.0 - ((pos.y - top_y) / fader_track_h).clamp(0.0, 1.0);
                     let new_db = fader_norm_to_db(norm);
@@ -766,6 +770,8 @@ impl RophSynthApp {
                 );
             }
         }
+
+        resp_l.union(resp_r)
     }
 
     pub(crate) fn draw_db_and_link_row(

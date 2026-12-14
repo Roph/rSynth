@@ -53,7 +53,7 @@ impl RophSynthApp {
                                             .strong()
                                             .color(Color32::from_rgb(20, 22, 26)),
                                     );
-                                    Self::draw_fader_and_meter(
+                                    let _ = Self::draw_fader_and_meter(
                                         ui,
                                         "master",
                                         &self.shared.master,
@@ -166,7 +166,9 @@ impl RophSynthApp {
                                         ui.vertical_centered(|ui| {
                                             let mut pan =
                                                 bits_to_f32(m.pan.load(Ordering::Relaxed));
-                                            if Self::draw_rotary_knob(ui, &mut pan, 0.0) {
+                                            let (pan_changed, _) =
+                                                Self::draw_rotary_knob(ui, &mut pan, 0.0);
+                                            if pan_changed {
                                                 m.pan.store(f32_to_bits(pan), Ordering::Relaxed);
                                             }
                                             let pan_txt = Self::format_pan(pan);
@@ -497,9 +499,80 @@ impl RophSynthApp {
                             }
                         });
 
-                        let c = &self.shared.channels[ch];
                         let ch_salt = format!("ch_{}", ch);
-                        Self::draw_fader_and_meter(ui, &ch_salt, c, post_fader, false);
+                        let fader_resp = {
+                            let c = &self.shared.channels[ch];
+                            Self::draw_fader_and_meter(ui, &ch_salt, c, post_fader, false)
+                        };
+                        let cur_l_bits = self.shared.channels[ch]
+                            .fader_l_db
+                            .load(Ordering::Relaxed);
+                        let cur_r_bits = self.shared.channels[ch]
+                            .fader_r_db
+                            .load(Ordering::Relaxed);
+                        let cur_linked = self.shared.channels[ch].linked.load(Ordering::Relaxed);
+                        fader_resp.context_menu(|ui| {
+                            ui.label(
+                                egui::RichText::new("Copy Volume Level To:")
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new(format!("copy_vol_grid_{}", ch))
+                                .spacing([4.0, 4.0])
+                                .show(ui, |ui| {
+                                    for row in 0..4 {
+                                        for col in 0..4 {
+                                            let target_idx = row * 4 + col;
+                                            let is_self = target_idx == ch;
+                                            if ui
+                                                .add_enabled(
+                                                    !is_self,
+                                                    egui::Button::new(
+                                                        egui::RichText::new(format!(
+                                                            "{}",
+                                                            target_idx + 1
+                                                        ))
+                                                        .strong(),
+                                                    )
+                                                    .min_size(Vec2::new(36.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                let target = &self.shared.channels[target_idx];
+                                                target
+                                                    .fader_l_db
+                                                    .store(cur_l_bits, Ordering::Relaxed);
+                                                target
+                                                    .fader_r_db
+                                                    .store(cur_r_bits, Ordering::Relaxed);
+                                                target.linked.store(cur_linked, Ordering::Relaxed);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized(
+                                    [156.0, 24.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("All 16 Tracks").strong(),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                for other in &self.shared.channels {
+                                    other.fader_l_db.store(cur_l_bits, Ordering::Relaxed);
+                                    other.fader_r_db.store(cur_r_bits, Ordering::Relaxed);
+                                    other.linked.store(cur_linked, Ordering::Relaxed);
+                                }
+                                ui.close_menu();
+                            }
+                        });
+
+                        let c = &self.shared.channels[ch];
                         Self::draw_db_and_link_row(ui, &ch_salt, ch_w, c);
 
                         ui.add_space(3.0);
@@ -611,9 +684,65 @@ impl RophSynthApp {
 
                             ui.vertical_centered(|ui| {
                                 let mut pan = bits_to_f32(c.pan.load(Ordering::Relaxed));
-                                if Self::draw_rotary_knob(ui, &mut pan, 0.0) {
+                                let (pan_changed, pan_resp) =
+                                    Self::draw_rotary_knob(ui, &mut pan, 0.0);
+                                if pan_changed {
                                     c.pan.store(f32_to_bits(pan), Ordering::Relaxed);
                                 }
+                                let cur_pan_bits = f32_to_bits(pan);
+                                pan_resp.context_menu(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Copy Pan Position To:")
+                                            .strong()
+                                            .size(11.5),
+                                    );
+                                    ui.add_space(4.0);
+                                    egui::Grid::new(format!("copy_pan_grid_{}", ch))
+                                        .spacing([4.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for row in 0..4 {
+                                                for col in 0..4 {
+                                                    let target_idx = row * 4 + col;
+                                                    let is_self = target_idx == ch;
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_self,
+                                                            egui::Button::new(
+                                                                egui::RichText::new(format!(
+                                                                    "{}",
+                                                                    target_idx + 1
+                                                                ))
+                                                                .strong(),
+                                                            )
+                                                            .min_size(Vec2::new(36.0, 24.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.shared.channels[target_idx]
+                                                            .pan
+                                                            .store(cur_pan_bits, Ordering::Relaxed);
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add_sized(
+                                            [156.0, 24.0],
+                                            egui::Button::new(
+                                                egui::RichText::new("All 16 Tracks").strong(),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        for other in &self.shared.channels {
+                                            other.pan.store(cur_pan_bits, Ordering::Relaxed);
+                                        }
+                                        ui.close_menu();
+                                    }
+                                });
                                 let pan_txt = Self::format_pan(pan);
                                 egui::Frame::none()
                                     .fill(Color32::from_rgb(16, 46, 56))

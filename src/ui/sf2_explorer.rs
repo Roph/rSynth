@@ -88,6 +88,7 @@ impl RophSynthApp {
                 let bank_col_w = 138.0;
                 let grid_line_col = Color32::from_rgb(28, 48, 62);
                 let cells_h = (grid_h - hdr_h).max(158.0);
+                let mut search_anchor_pos: Option<Pos2> = None;
 
                 egui::Frame::none()
                     .fill(Color32::from_rgb(10, 22, 32))
@@ -392,30 +393,241 @@ impl RophSynthApp {
                                 );
                             }
 
-                            // Fixed Top-Left Corner Cell ("P")
+                            // Fixed Top-Left Corner Cell (Magnifying Glass Search Button)
                             let p_hdr_rect = Rect::from_min_size(
                                 top_hdr_rect.min,
                                 Vec2::new(p_col_w, hdr_h),
                             );
-                            ui.painter().rect_filled(
-                                p_hdr_rect,
-                                Rounding::ZERO,
-                                Color32::from_rgb(18, 34, 48),
+                            search_anchor_pos = Some(Pos2::new(
+                                p_hdr_rect.left() + 4.0,
+                                p_hdr_rect.bottom() + 4.0,
+                            ));
+                            let search_btn_resp = ui
+                                .interact(
+                                    p_hdr_rect,
+                                    ui.id().with("sf2_explorer_search_btn"),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Search instruments in this SoundFont");
+
+                            let corner_fill = if self.sf2_search_open {
+                                Color32::from_rgb(36, 92, 128)
+                            } else if search_btn_resp.hovered() {
+                                Color32::from_rgb(28, 56, 78)
+                            } else {
+                                Color32::from_rgb(18, 34, 48)
+                            };
+                            let corner_stroke = if self.sf2_search_open {
+                                Stroke::new(1.2_f32, Color32::from_rgb(95, 225, 245))
+                            } else {
+                                Stroke::new(1.0_f32, grid_line_col)
+                            };
+                            ui.painter()
+                                .rect_filled(p_hdr_rect, Rounding::ZERO, corner_fill);
+                            ui.painter()
+                                .rect_stroke(p_hdr_rect, Rounding::ZERO, corner_stroke);
+
+                            let icon_col = if self.sf2_search_open || search_btn_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(155, 225, 248)
+                            };
+                            let lens_c = Pos2::new(
+                                p_hdr_rect.center().x - 2.0,
+                                p_hdr_rect.center().y - 1.5,
                             );
-                            ui.painter().rect_stroke(
-                                p_hdr_rect,
-                                Rounding::ZERO,
-                                Stroke::new(1.0_f32, grid_line_col),
+                            ui.painter().circle_stroke(
+                                lens_c,
+                                4.6,
+                                Stroke::new(1.6_f32, icon_col),
                             );
-                            ui.painter().text(
-                                p_hdr_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "P",
-                                FontId::proportional(11.5),
-                                Color32::WHITE,
+                            ui.painter().line_segment(
+                                [lens_c + Vec2::new(3.3, 3.3), lens_c + Vec2::new(7.2, 7.2)],
+                                Stroke::new(2.0_f32, icon_col),
                             );
+
+                            if search_btn_resp.clicked() {
+                                self.sf2_search_open = !self.sf2_search_open;
+                                if self.sf2_search_open {
+                                    self.sf2_search_focus_next = true;
+                                }
+                            }
                         }
                     });
+
+                if self.sf2_search_open {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.sf2_search_open = false;
+                    } else if let Some(anchor) = search_anchor_pos {
+                        let query_lower = self.sf2_search_query.trim().to_ascii_lowercase();
+                        let mut matches: Vec<(u8, u16, u8)> = if query_lower.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.explorer_catalog
+                                .presets
+                                .values()
+                                .filter_map(|m| {
+                                    let name_lower = m.name.to_ascii_lowercase();
+                                    if name_lower.contains(&query_lower) {
+                                        let rank = if name_lower == query_lower {
+                                            0
+                                        } else if name_lower.starts_with(&query_lower) {
+                                            1
+                                        } else {
+                                            2
+                                        };
+                                        Some((rank, m.bank, m.patch))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        };
+                        matches.sort();
+
+                        if !matches.is_empty() {
+                            self.sf2_search_match_idx =
+                                self.sf2_search_match_idx.min(matches.len() - 1);
+                        } else {
+                            self.sf2_search_match_idx = 0;
+                        }
+
+                        let mut jump_to_idx: Option<usize> = None;
+                        let mut close_search = false;
+
+                        egui::Area::new(ui.id().with("sf2_explorer_search_popup"))
+                            .fixed_pos(anchor)
+                            .order(egui::Order::Foreground)
+                            .show(ctx, |ui| {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(18, 34, 48))
+                                    .stroke(Stroke::new(
+                                        1.5_f32,
+                                        Color32::from_rgb(75, 175, 225),
+                                    ))
+                                    .rounding(Rounding::same(4.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let edit_resp = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.sf2_search_query,
+                                                )
+                                                .desired_width(190.0)
+                                                .hint_text("Find instrument..."),
+                                            );
+                                            if self.sf2_search_focus_next {
+                                                edit_resp.request_focus();
+                                                self.sf2_search_focus_next = false;
+                                            }
+
+                                            if edit_resp.changed() {
+                                                self.sf2_search_match_idx = 0;
+                                                if !matches.is_empty() {
+                                                    jump_to_idx = Some(0);
+                                                }
+                                            }
+
+                                            let enter_pressed = (edit_resp.has_focus()
+                                                || edit_resp.lost_focus())
+                                                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if enter_pressed && !matches.is_empty() {
+                                                let step_back = ctx.input(|i| i.modifiers.shift);
+                                                let next = if step_back {
+                                                    (self.sf2_search_match_idx + matches.len() - 1)
+                                                        % matches.len()
+                                                } else {
+                                                    (self.sf2_search_match_idx + 1) % matches.len()
+                                                };
+                                                self.sf2_search_match_idx = next;
+                                                jump_to_idx = Some(next);
+                                                edit_resp.request_focus();
+                                            }
+
+                                            if !query_lower.is_empty() {
+                                                let count_txt = if matches.is_empty() {
+                                                    "0/0".to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}/{}",
+                                                        self.sf2_search_match_idx + 1,
+                                                        matches.len()
+                                                    )
+                                                };
+                                                let count_col = if matches.is_empty() {
+                                                    Color32::from_rgb(235, 115, 115)
+                                                } else {
+                                                    Color32::from_rgb(130, 225, 245)
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(count_txt)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(count_col),
+                                                );
+                                            }
+
+                                            if ui
+                                                .add_enabled(
+                                                    matches.len() > 1,
+                                                    egui::Button::new("<")
+                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                )
+                                                .on_hover_text("Previous match (Shift+Enter)")
+                                                .clicked()
+                                            {
+                                                let prev = (self.sf2_search_match_idx
+                                                    + matches.len()
+                                                    - 1)
+                                                    % matches.len();
+                                                self.sf2_search_match_idx = prev;
+                                                jump_to_idx = Some(prev);
+                                            }
+
+                                            if ui
+                                                .add_enabled(
+                                                    matches.len() > 1,
+                                                    egui::Button::new(">")
+                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                )
+                                                .on_hover_text("Next match (Enter)")
+                                                .clicked()
+                                            {
+                                                let next = (self.sf2_search_match_idx + 1)
+                                                    % matches.len();
+                                                self.sf2_search_match_idx = next;
+                                                jump_to_idx = Some(next);
+                                            }
+
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("X")
+                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                )
+                                                .on_hover_text("Close search (Esc)")
+                                                .clicked()
+                                            {
+                                                close_search = true;
+                                            }
+                                        });
+                                    });
+                            });
+
+                        if close_search {
+                            self.sf2_search_open = false;
+                        } else if let Some(idx) = jump_to_idx {
+                            if let Some(&(_, bank, patch)) = matches.get(idx) {
+                                self.explorer_selected_bank = bank;
+                                self.explorer_selected_patch = patch;
+                                self.explorer_scroll_to_selected_frames = 3;
+                                self.sync_audition_synth();
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
 
                 if self.explorer_scroll_to_selected_frames > 0 && did_scroll {
                     self.explorer_scroll_to_selected_frames -= 1;

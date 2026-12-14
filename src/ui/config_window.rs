@@ -856,14 +856,35 @@ impl RophSynthApp {
                             |ui| {
                                 ui.set_width(225.0);
                                 ui.add_space(6.0);
-                                ui.image((logo_tex.id(), Vec2::new(112.0, 112.0)));
+                                let logo_resp = ui
+                                    .add(
+                                        egui::Image::new((
+                                            logo_tex.id(),
+                                            Vec2::new(112.0, 112.0),
+                                        ))
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("https://roph.eu");
+                                if logo_resp.clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab("https://roph.eu"));
+                                }
                                 ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(format!("rSynth {}", APP_VERSION))
-                                        .size(16.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
+                                let title_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("rSynth {}", APP_VERSION))
+                                                .size(16.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("https://roph.eu");
+                                if title_resp.clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab("https://roph.eu"));
+                                }
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
@@ -920,14 +941,6 @@ impl RophSynthApp {
                                             .color(Color32::from_rgb(180, 192, 210)),
                                     );
                                 });
-                                ui.add_space(8.0);
-                                ui.hyperlink_to(
-                                    egui::RichText::new("https://roph.eu/synth")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(245, 115, 245)),
-                                    "https://roph.eu/synth",
-                                );
                                 ui.with_layout(
                                     egui::Layout::bottom_up(egui::Align::Center),
                                     |ui| {

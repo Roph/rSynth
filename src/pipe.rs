@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
@@ -132,7 +132,7 @@ fn read_exact_overlapped(
     pipe: win32::Handle,
     buf: &mut [u8],
     io_event: win32::Handle,
-    wake_event: win32::Handle,
+    stop_event: win32::Handle,
     shared: &SharedMixerState,
     shutdown: &AtomicBool,
 ) -> bool {
@@ -175,7 +175,7 @@ fn read_exact_overlapped(
         }
 
         loop {
-            let handles = [io_event, wake_event];
+            let handles = [io_event, stop_event];
             let wait_res =
                 unsafe { win32::WaitForMultipleObjects(2, handles.as_ptr(), 0, win32::INFINITE) };
             if wait_res == win32::WAIT_OBJECT_0 {
@@ -186,18 +186,6 @@ fn read_exact_overlapped(
                 }
                 total += transferred as usize;
                 break;
-            } else if wait_res == win32::WAIT_OBJECT_0 + 1 {
-                if shutdown.load(Ordering::Acquire)
-                    || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
-                {
-                    unsafe {
-                        let _ = win32::CancelIoEx(pipe, &mut ov);
-                        let mut dummy = 0u32;
-                        let _ = win32::GetOverlappedResult(pipe, &mut ov, &mut dummy, 1);
-                    }
-                    return false;
-                }
-                // Unrelated wake (e.g. setting changed while pipe remains enabled); keep waiting
             } else {
                 unsafe {
                     let _ = win32::CancelIoEx(pipe, &mut ov);
@@ -209,6 +197,114 @@ fn read_exact_overlapped(
         }
     }
     true
+}
+
+#[cfg(target_os = "windows")]
+fn run_pipe_client_reader(
+    pipe_raw: isize,
+    stop_event_raw: isize,
+    shared: Arc<SharedMixerState>,
+    midi_tx: Sender<IncomingMidiEvent>,
+    audio_tx: Sender<AudioCmd>,
+    shutdown: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+) {
+    use core::ptr::{null, null_mut};
+
+    let pipe = pipe_raw as win32::Handle;
+    let stop_event = stop_event_raw as win32::Handle;
+    let io_event = unsafe { win32::CreateEventW(null_mut(), 1, 0, null()) };
+
+    if !io_event.is_null() {
+        let mut len_buf = [0u8; 1];
+        let mut msg_buf = [0u8; 64];
+
+        loop {
+            if !read_exact_overlapped(
+                pipe,
+                &mut len_buf,
+                io_event,
+                stop_event,
+                &shared,
+                &shutdown,
+            ) {
+                break;
+            }
+            let pkt_len = len_buf[0] as usize;
+            if pkt_len == 0 || pkt_len > 63 {
+                break;
+            }
+            if !read_exact_overlapped(
+                pipe,
+                &mut msg_buf[..pkt_len],
+                io_event,
+                stop_event,
+                &shared,
+                &shutdown,
+            ) {
+                break;
+            }
+
+            if shared.midi_playing.load(Ordering::Relaxed)
+                || shared.midi_paused.load(Ordering::Relaxed)
+                || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+
+            if pkt_len >= 2 {
+                let status = msg_buf[0];
+                let status_hi = status & 0xF0;
+                if (0x80..=0xE0).contains(&status_hi) {
+                    let now_ms = shared.elapsed_ms();
+                    shared
+                        .global_midi_activity_ms
+                        .store(now_ms, Ordering::Relaxed);
+                    let ch = (status & 0x0F) as usize;
+                    if ch < NUM_CHANNELS {
+                        shared.channels[ch]
+                            .midi_activity_ms
+                            .store(now_ms, Ordering::Relaxed);
+                    }
+                    let _ = midi_tx.send(IncomingMidiEvent {
+                        status,
+                        data1: msg_buf[1],
+                        data2: if pkt_len >= 3 { msg_buf[2] } else { 0 },
+                        source: MidiSource::Rabit,
+                    });
+                }
+            }
+        }
+
+        unsafe {
+            let _ = win32::CloseHandle(io_event);
+        }
+    }
+
+    if active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+        shared.rabit_connected.store(false, Ordering::Relaxed);
+        if !shutdown.load(Ordering::Acquire) {
+            let _ = audio_tx.send(AudioCmd::RabitDisconnectedPanic);
+        }
+    }
+
+    unsafe {
+        let _ = win32::DisconnectNamedPipe(pipe);
+        let _ = win32::CloseHandle(pipe);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reap_finished_readers(handles: &mut Vec<std::thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let jh = handles.swap_remove(i);
+            let _ = jh.join();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -240,16 +336,39 @@ pub(crate) fn spawn_rabit_pipe_server(
             if io_event.is_null() {
                 return;
             }
+            // Manual-reset stop event shared with active reader threads while this acceptor runs
+            let stop_readers_event = unsafe { win32::CreateEventW(null_mut(), 1, 0, null()) };
+            if stop_readers_event.is_null() {
+                unsafe {
+                    let _ = win32::CloseHandle(io_event);
+                }
+                return;
+            }
 
             let pipe_name: Vec<u16> = "\\\\.\\pipe\\rsynth-midi\0".encode_utf16().collect();
+            let active_conns = Arc::new(AtomicUsize::new(0));
+            let mut reader_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+            let mut reader_seq: u64 = 0;
 
             while !shutdown_thread.load(Ordering::Acquire) {
+                reap_finished_readers(&mut reader_handles);
+
                 if !shared.allow_rabit_pipe.load(Ordering::Relaxed) {
+                    unsafe {
+                        let _ = win32::SetEvent(stop_readers_event);
+                    }
+                    for jh in reader_handles.drain(..) {
+                        let _ = jh.join();
+                    }
                     shared.rabit_connected.store(false, Ordering::Relaxed);
                     unsafe {
                         let _ = win32::WaitForSingleObject(wake_h, win32::INFINITE);
                     }
                     continue;
+                }
+
+                unsafe {
+                    let _ = win32::ResetEvent(stop_readers_event);
                 }
 
                 let pipe = unsafe {
@@ -338,83 +457,61 @@ pub(crate) fn spawn_rabit_pipe_server(
                     && !shutdown_thread.load(Ordering::Acquire)
                     && shared.allow_rabit_pipe.load(Ordering::Relaxed)
                 {
+                    active_conns.fetch_add(1, Ordering::AcqRel);
                     shared.rabit_connected.store(true, Ordering::Relaxed);
-                    let mut len_buf = [0u8; 1];
-                    let mut msg_buf = [0u8; 64];
 
-                    loop {
-                        if !read_exact_overlapped(
-                            pipe,
-                            &mut len_buf,
-                            io_event,
-                            wake_h,
-                            &shared,
-                            &shutdown_thread,
-                        ) {
-                            break;
-                        }
-                        let pkt_len = len_buf[0] as usize;
-                        if pkt_len == 0 || pkt_len > 63 {
-                            break;
-                        }
-                        if !read_exact_overlapped(
-                            pipe,
-                            &mut msg_buf[..pkt_len],
-                            io_event,
-                            wake_h,
-                            &shared,
-                            &shutdown_thread,
-                        ) {
-                            break;
-                        }
+                    reader_seq = reader_seq.wrapping_add(1);
+                    let pipe_raw = pipe as isize;
+                    let stop_raw = stop_readers_event as isize;
+                    let shared_c = Arc::clone(&shared);
+                    let midi_tx_c = midi_tx.clone();
+                    let audio_tx_c = audio_tx.clone();
+                    let shutdown_c = Arc::clone(&shutdown_thread);
+                    let active_conns_c = Arc::clone(&active_conns);
 
-                        if shared.midi_playing.load(Ordering::Relaxed)
-                            || shared.midi_paused.load(Ordering::Relaxed)
-                            || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
-                        {
-                            continue;
+                    match std::thread::Builder::new()
+                        .name(format!("rsynth-midi-pipe-{}", reader_seq))
+                        .spawn(move || {
+                            run_pipe_client_reader(
+                                pipe_raw,
+                                stop_raw,
+                                shared_c,
+                                midi_tx_c,
+                                audio_tx_c,
+                                shutdown_c,
+                                active_conns_c,
+                            );
+                        }) {
+                        Ok(jh) => {
+                            reader_handles.push(jh);
                         }
-
-                        if pkt_len >= 2 {
-                            let status = msg_buf[0];
-                            let status_hi = status & 0xF0;
-                            if (0x80..=0xE0).contains(&status_hi) {
-                                let now_ms = shared.elapsed_ms();
-                                shared
-                                    .global_midi_activity_ms
-                                    .store(now_ms, Ordering::Relaxed);
-                                let ch = (status & 0x0F) as usize;
-                                if ch < NUM_CHANNELS {
-                                    shared.channels[ch]
-                                        .midi_activity_ms
-                                        .store(now_ms, Ordering::Relaxed);
-                                }
-                                let _ = midi_tx.send(IncomingMidiEvent {
-                                    status,
-                                    data1: msg_buf[1],
-                                    data2: if pkt_len >= 3 { msg_buf[2] } else { 0 },
-                                    source: MidiSource::Rabit,
-                                });
+                        Err(_) => {
+                            if active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                shared.rabit_connected.store(false, Ordering::Relaxed);
+                            }
+                            unsafe {
+                                let _ = win32::DisconnectNamedPipe(pipe);
+                                let _ = win32::CloseHandle(pipe);
                             }
                         }
                     }
-
-                    shared.rabit_connected.store(false, Ordering::Relaxed);
-                    if !shutdown_thread.load(Ordering::Acquire) {
-                        let _ = audio_tx.send(AudioCmd::RabitDisconnectedPanic);
-                    }
+                } else {
                     unsafe {
-                        let _ = win32::DisconnectNamedPipe(pipe);
+                        let _ = win32::CloseHandle(pipe);
                     }
                 }
+            }
 
-                unsafe {
-                    let _ = win32::CloseHandle(pipe);
-                }
+            unsafe {
+                let _ = win32::SetEvent(stop_readers_event);
+            }
+            for jh in reader_handles.drain(..) {
+                let _ = jh.join();
             }
 
             shared.rabit_connected.store(false, Ordering::Relaxed);
             unsafe {
+                let _ = win32::CloseHandle(stop_readers_event);
                 let _ = win32::CloseHandle(io_event);
             }
         })

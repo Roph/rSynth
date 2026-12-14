@@ -81,6 +81,10 @@ pub(crate) struct RophSynthApp {
     pub(crate) explorer_scroll_to_selected_frames: u8,
     pub(crate) explorer_scroll_piano_center: bool,
     pub(crate) explorer_held_key: Option<i32>,
+    pub(crate) sf2_search_open: bool,
+    pub(crate) sf2_search_query: String,
+    pub(crate) sf2_search_focus_next: bool,
+    pub(crate) sf2_search_match_idx: usize,
 
     // MIDI File Player & Playlist State
     pub(crate) midi_playlist: Vec<PathBuf>,
@@ -299,6 +303,10 @@ impl RophSynthApp {
             explorer_scroll_to_selected_frames: 0,
             explorer_scroll_piano_center: true,
             explorer_held_key: None,
+            sf2_search_open: false,
+            sf2_search_query: String::new(),
+            sf2_search_focus_next: false,
+            sf2_search_match_idx: 0,
             midi_playlist: Vec::new(),
             midi_selected_idx: None,
             midi_loaded_song: None,

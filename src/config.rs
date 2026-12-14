@@ -9,7 +9,7 @@ use std::time::Instant;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const APP_VERSION: &str = "2.6.0";
+pub(crate) const APP_VERSION: &str = "2.6.1";
 pub(crate) const NUM_CHANNELS: usize = 16;
 pub(crate) const HEADROOM_BOOST: f32 = 16.0;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
