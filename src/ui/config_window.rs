@@ -87,8 +87,8 @@ impl RophSynthApp {
 
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(475.0);
-                            ui.set_min_height(355.0);
+                            ui.set_width(510.0);
+                            ui.set_min_height(435.0);
 
                             // Settings Category Tabs: General | Audio | Display
                             ui.horizontal(|ui| {
@@ -518,6 +518,48 @@ impl RophSynthApp {
                                         }
                                     });
 
+                                    ui.add_space(2.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut self.config.allow_rabit_pipe,
+                                            "Allow direct input from Rabit",
+                                        )
+                                        .on_hover_text(
+                                            "Listen on \\\\.\\pipe\\rsynth-midi for direct MIDI input from Rabit without a virtual MIDI cable",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                        self.shared.allow_rabit_pipe.store(
+                                            self.config.allow_rabit_pipe,
+                                            Ordering::Relaxed,
+                                        );
+                                        self.pipe_control.wake();
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(20.0);
+                                        if ui
+                                            .add_enabled(
+                                                self.config.allow_rabit_pipe,
+                                                egui::Checkbox::new(
+                                                    &mut self.config.rabit_ignore_other_midi,
+                                                    "Ignore other MIDI while connected to Rabit",
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "When enabled (default), external MIDI hardware ports are muted while Rabit is connected; uncheck to mix both",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.shared.rabit_ignore_other_midi.store(
+                                                self.config.rabit_ignore_other_midi,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+
                                     ui.horizontal(|ui| {
                                         ui.add_sized(
                                             [125.0, 20.0],
@@ -615,20 +657,58 @@ impl RophSynthApp {
 
                                     ui.separator();
 
+                                    ui.heading("Soundfont");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .button("Load built-in GeneralUser GS")
+                                            .on_hover_text(
+                                                "Load the embedded GeneralUser GS SoundFont as the Global SoundFont",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.load_embedded_generaluser_global();
+                                        }
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut self.config.always_load_generaluser_gs,
+                                                "Always load GeneralUser GS when rSynth is opened",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                        }
+                                    });
+
+                                    ui.separator();
+
                                     ui.heading("MIDI Handling");
-                                    if ui
-                                        .checkbox(
-                                            &mut self.config.bypass_cc_remap_for_local_midi,
-                                            "Bypass CC remap for local MIDI files",
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                        self.shared.bypass_cc_remap_local_midi.store(
-                                            self.config.bypass_cc_remap_for_local_midi,
-                                            Ordering::Relaxed,
-                                        );
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut self.config.bypass_cc_remap_for_local_midi,
+                                                "Bypass CC remap for local MIDI files",
+                                            )
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            self.shared.bypass_cc_remap_local_midi.store(
+                                                self.config.bypass_cc_remap_for_local_midi,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        ui.add_space(12.0);
+                                        if ui
+                                            .button("State Reset")
+                                            .on_hover_text(
+                                                "Reset MIDI controller/effect state (Volume, Expression, Pan, Reverb, Chorus, Modulation, Sustain, Pitch Bend) to cold-open MIDI defaults without changing programs, banks, mixer strips, or VSTs",
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ =
+                                                self.audio_tx.send(AudioCmd::ResetMidiEngineState);
+                                        }
+                                    });
 
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
@@ -771,10 +851,10 @@ impl RophSynthApp {
                         ui.separator();
 
                         ui.allocate_ui_with_layout(
-                            Vec2::new(220.0, 355.0),
+                            Vec2::new(225.0, 435.0),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
-                                ui.set_width(220.0);
+                                ui.set_width(225.0);
                                 ui.add_space(6.0);
                                 ui.image((logo_tex.id(), Vec2::new(112.0, 112.0)));
                                 ui.add_space(8.0);
@@ -816,6 +896,26 @@ impl RophSynthApp {
                                     );
                                     ui.label(
                                         egui::RichText::new("'s research.")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(180, 192, 210)),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label(
+                                        egui::RichText::new("Embedded SoundFont: ")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(180, 192, 210)),
+                                    );
+                                    ui.hyperlink_to(
+                                        egui::RichText::new("GeneralUser GS")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(110, 195, 255)),
+                                        "https://www.schristiancollins.com/generaluser",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(".")
                                             .size(11.0)
                                             .color(Color32::from_rgb(180, 192, 210)),
                                     );
@@ -960,7 +1060,7 @@ impl RophSynthApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_max_width(380.0);
+                    ui.set_max_width(450.0);
                     ui.label(
                         "No Global SoundFont (.sf2) is loaded and MIDI Out is currently disabled.",
                     );
@@ -978,6 +1078,16 @@ impl RophSynthApp {
                             self.prompt_missing_midi_output = false;
                             self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);
                         }
+                        if ui.button("Load GeneralUser GS").clicked() {
+                            self.prompt_missing_midi_output = false;
+                            self.load_embedded_generaluser_global();
+                            if self.resume_play_after_output_prompt
+                                && self.midi_loaded_song.is_some()
+                            {
+                                let _ = self.audio_tx.send(AudioCmd::MidiPlay);
+                            }
+                            self.resume_play_after_output_prompt = false;
+                        }
                         if ui.button("Enable MIDI Out").clicked() {
                             self.prompt_missing_midi_output = false;
                             self.shared.midi_out_enabled.store(true, Ordering::Relaxed);
@@ -992,6 +1102,36 @@ impl RophSynthApp {
                         if ui.button("Cancel").clicked() {
                             self.prompt_missing_midi_output = false;
                             self.resume_play_after_output_prompt = false;
+                        }
+                    });
+                });
+        }
+
+        if self.prompt_first_run_generaluser
+            && self.prompt_restore_autosave.is_none()
+            && !self.prompt_debug_enabled
+        {
+            egui::Window::new("Welcome to rSynth")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        "Welcome! rSynth needs a soundfont to produce any sound; Would you like to load the embedded GeneralUser GS soundfont? You may load it again in the future by right clicking the Load .SF2 button, or from the config window.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            self.prompt_first_run_generaluser = false;
+                            self.config.firstrun = true;
+                            self.config.save();
+                            self.load_embedded_generaluser_global();
+                        }
+                        if ui.button("No").clicked() {
+                            self.prompt_first_run_generaluser = false;
+                            self.config.firstrun = true;
+                            self.config.save();
                         }
                     });
                 });

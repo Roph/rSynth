@@ -612,6 +612,8 @@ pub(crate) enum AudioCmd {
         save_to: Option<PathBuf>,
     },
     AllNotesOff,
+    ResetMidiEngineState,
+    RabitDisconnectedPanic,
 
     // MIDI File Player Commands
     LoadMidiSong {
@@ -1034,6 +1036,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) cc11_gain_smooth: [f32; NUM_CHANNELS],
     pub(crate) vel_trim_gain: [f32; NUM_CHANNELS],
     pub(crate) active_notes: [[bool; 128]; NUM_CHANNELS],
+    pub(crate) rabit_active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) audition_notes: [bool; 128],
     pub(crate) debug_watch_ch: Option<(usize, u8, u8, u32)>,
     pub(crate) reverbs: [StereoReverb; NUM_CHANNELS],
@@ -1193,6 +1196,7 @@ impl AudioThreadDsp {
         data1: u8,
         data2: u8,
         from_file_sequencer: bool,
+        midi_source: Option<MidiSource>,
     ) {
         let status_hi = status & 0xF0;
         let ch = (status & 0x0F) as usize;
@@ -1287,6 +1291,7 @@ impl AudioThreadDsp {
                 }
             } else if mapped_cc == 120 || mapped_cc == 123 {
                 self.active_notes[ch].fill(false);
+                self.rabit_active_notes[ch].fill(false);
                 shared_audio.channels[ch].clear_note_hits();
             }
 
@@ -1330,6 +1335,9 @@ impl AudioThreadDsp {
 
             if status_hi == 0x90 {
                 self.active_notes[ch][shifted_key] = d2 > 0;
+                if midi_source == Some(MidiSource::Rabit) {
+                    self.rabit_active_notes[ch][shifted_key] = d2 > 0;
+                }
                 if d2 > 0 {
                     shared_audio.channels[ch].note_on_ms[shifted_key]
                         .store(now_ms, Ordering::Release);
@@ -1394,6 +1402,9 @@ impl AudioThreadDsp {
                 }
             } else if status_hi == 0x80 {
                 self.active_notes[ch][shifted_key] = false;
+                if midi_source == Some(MidiSource::Rabit) {
+                    self.rabit_active_notes[ch][shifted_key] = false;
+                }
                 if shared_audio.channels[ch].note_is_on[shifted_key].load(Ordering::Relaxed) {
                     shared_audio.channels[ch].note_off_ms[shifted_key]
                         .store(now_ms, Ordering::Release);
@@ -1437,6 +1448,7 @@ impl AudioThreadDsp {
     pub(crate) fn silence_all_synths(&mut self) {
         for ch in 0..NUM_CHANNELS {
             self.active_notes[ch].fill(false);
+            self.rabit_active_notes[ch].fill(false);
             if let Some(synth) = self.synths[ch].as_mut() {
                 synth.note_off_all(true);
             }
@@ -1496,7 +1508,7 @@ impl AudioThreadDsp {
                 } => {
                     let hi = status & 0xF0;
                     if hi != 0x90 && hi != 0x80 && hi != 0xA0 {
-                        self.dispatch_midi_message(shared_audio, status, data1, data2, true);
+                        self.dispatch_midi_message(shared_audio, status, data1, data2, true, None);
                     }
                 }
             }
@@ -1836,6 +1848,69 @@ impl AudioThreadDsp {
             AudioCmd::AllNotesOff => {
                 self.silence_all_synths_and_leds(shared_audio);
             }
+            AudioCmd::ResetMidiEngineState => {
+                self.silence_all_synths_and_leds(shared_audio);
+                self.vel_trim_gain = [1.0; NUM_CHANNELS];
+                for ch in 0..NUM_CHANNELS {
+                    self.cc7_val[ch] = 100;
+                    self.cc11_val[ch] = 127;
+                    self.cc7_gain_smooth[ch] = (100.0_f32 / 127.0).powi(2);
+                    self.cc11_gain_smooth[ch] = 1.0;
+                }
+                if let Some(backup) = self.live_channel_state_backup.as_mut() {
+                    backup.cc7_val = [100; NUM_CHANNELS];
+                    backup.cc11_val = [127; NUM_CHANNELS];
+                }
+                self.rebuild_all_channel_synths_quiet(shared_audio);
+                if self.midi_out_enabled {
+                    for ch in 0..NUM_CHANNELS {
+                        let c = ch as u8;
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 121, 0));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 7, 100));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 11, 127));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 10, 64));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 1, 0));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 91, 40));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 93, 0));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xB0 | c, 64, 0));
+                        let _ = self.midi_out_tx.send(MidiOutCmd::Short(0xE0 | c, 0, 64));
+                    }
+                }
+            }
+            AudioCmd::RabitDisconnectedPanic => {
+                let mut any_stuck = false;
+                let now_ms = shared_audio.elapsed_ms();
+                for ch in 0..NUM_CHANNELS {
+                    let mut ch_had_stuck = false;
+                    for key in 0..128 {
+                        if self.rabit_active_notes[ch][key] {
+                            self.rabit_active_notes[ch][key] = false;
+                            self.active_notes[ch][key] = false;
+                            ch_had_stuck = true;
+                            any_stuck = true;
+                            if let Some(synth) = self.synths[ch].as_mut() {
+                                synth.process_midi_message(ch as i32, 0x80, key as i32, 0);
+                            }
+                            if shared_audio.channels[ch].note_is_on[key].load(Ordering::Relaxed) {
+                                shared_audio.channels[ch].note_off_ms[key]
+                                    .store(now_ms, Ordering::Release);
+                                shared_audio.channels[ch].note_is_on[key]
+                                    .store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                    if ch_had_stuck {
+                        if let Some(synth) = self.synths[ch].as_mut() {
+                            synth.process_midi_message(ch as i32, 0xB0, 64, 0);
+                        }
+                    }
+                }
+                if any_stuck && shared_audio.debug.is_enabled() {
+                    shared_audio.debug.log(
+                        "[RABIT PIPE] Disconnected with notes still ON; silenced Rabit notes.",
+                    );
+                }
+            }
             AudioCmd::LoadMidiSong { song, auto_play } => {
                 shared_audio
                     .midi_dur_sec_bits
@@ -2040,7 +2115,7 @@ impl AudioThreadDsp {
                             data1,
                             data2,
                         } => {
-                            self.dispatch_midi_message(shared_audio, status, data1, data2, true);
+                            self.dispatch_midi_message(shared_audio, status, data1, data2, true, None);
                         }
                     }
                     self.midi_event_cursor += 1;
@@ -2072,8 +2147,10 @@ impl AudioThreadDsp {
             }
         }
 
-        // Process Live External MIDI Port Events (disabled while local MIDI file playback is active)
+        // Process Live External MIDI Port & Pipe Events (disabled while local MIDI file playback is active)
         let local_file_active = self.midi_playing || self.midi_paused;
+        let rabit_exclusive = shared_audio.rabit_connected.load(Ordering::Relaxed)
+            && shared_audio.rabit_ignore_other_midi.load(Ordering::Relaxed);
         let record_ext_midi = self.wav_writer.is_some()
             && !self.rec_saw_local_midi
             && shared_audio
@@ -2081,6 +2158,9 @@ impl AudioThreadDsp {
                 .load(Ordering::Relaxed);
         while let Ok(ev) = self.midi_rx.try_recv() {
             if !local_file_active {
+                if ev.source == MidiSource::Hardware && rabit_exclusive {
+                    continue;
+                }
                 if record_ext_midi && self.rec_events.len() < self.rec_events.capacity() {
                     self.rec_events.push(RecordedMidiEvent {
                         sample_offset: self.rec_sample_cursor,
@@ -2089,7 +2169,14 @@ impl AudioThreadDsp {
                         data2: ev.data2,
                     });
                 }
-                self.dispatch_midi_message(shared_audio, ev.status, ev.data1, ev.data2, false);
+                self.dispatch_midi_message(
+                    shared_audio,
+                    ev.status,
+                    ev.data1,
+                    ev.data2,
+                    false,
+                    Some(ev.source),
+                );
             }
         }
 

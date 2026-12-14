@@ -931,19 +931,30 @@ impl RophSynthApp {
 
                     ui.separator();
 
-                    let load_sf2_resp = ui.add(egui::Button::new(
-                        egui::RichText::new("Load .SF2").size(11.5).color(Color32::WHITE),
-                    ));
+                    let load_sf2_resp = ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("Load .SF2")
+                                .size(11.5)
+                                .color(Color32::WHITE),
+                        ))
+                        .on_hover_text(
+                            "Left-click: Browse for SoundFont (.sf2)\nRight-click: Load built-in GeneralUser GS",
+                        );
                     if load_sf2_resp.clicked() {
                         self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);
                     }
+                    load_sf2_resp.context_menu(|ui| {
+                        if ui.button("Load built-in GeneralUser GS").clicked() {
+                            self.load_embedded_generaluser_global();
+                            ui.close_menu();
+                        }
+                    });
 
                     let sf2_label = self
                         .global_sf2_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("No .SF2 Loaded");
+                        .as_deref()
+                        .map(format_sf2_display_name)
+                        .unwrap_or_else(|| "No .SF2 Loaded".to_string());
                     let sf2_lbl_resp = ui.label(
                         egui::RichText::new(sf2_label)
                             .size(11.5)
@@ -1034,28 +1045,79 @@ impl RophSynthApp {
 
                         let local_file_active = self.shared.midi_playing.load(Ordering::Relaxed)
                             || self.shared.midi_paused.load(Ordering::Relaxed);
-                        let midi_status = if local_file_active {
-                            "MIDI: Local File".to_string()
-                        } else if let Some(idx) = self.selected_midi_port {
-                            format!(
-                                "MIDI: {}",
-                                self.midi_port_names
-                                    .get(idx)
-                                    .map(|s| s.as_str())
-                                    .unwrap_or("Connected")
+                        let rabit_connected = self.shared.rabit_connected.load(Ordering::Relaxed);
+                        let rabit_ignore = self.config.rabit_ignore_other_midi;
+                        let hw_port_name = self
+                            .selected_midi_port
+                            .and_then(|idx| self.midi_port_names.get(idx))
+                            .map(|s| s.as_str());
+
+                        if local_file_active {
+                            ui.label(
+                                egui::RichText::new("MIDI: Local File")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(125, 232, 248)),
+                            );
+                        } else if rabit_connected && !rabit_ignore && hw_port_name.is_some() {
+                            let dev_name = hw_port_name.unwrap_or("MIDI Device");
+                            ui.label(
+                                egui::RichText::new("MIDI: Mixed")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(175, 182, 195)),
                             )
+                            .on_hover_text(format!("Listening to {} and Rabit", dev_name));
+                        } else if rabit_connected {
+                            let tip = if rabit_ignore {
+                                "Listening to Rabit Direct Link (ignoring other MIDI inputs)"
+                            } else {
+                                "Listening to Rabit Direct Link"
+                            };
+                            let prefix_col = Color32::from_rgb(175, 182, 195);
+                            let rabit_col = Color32::from_rgb(0xC7, 0x0C, 0xB1);
+                            let font = FontId::proportional(11.0);
+                            let prefix_galley = ui.painter().layout_no_wrap(
+                                "MIDI: ".to_string(),
+                                font.clone(),
+                                prefix_col,
+                            );
+                            let rabit_galley = ui.painter().layout_no_wrap(
+                                "Rabit".to_string(),
+                                font,
+                                rabit_col,
+                            );
+                            let total_w = prefix_galley.size().x + rabit_galley.size().x + 1.0;
+                            let total_h = prefix_galley.size().y.max(rabit_galley.size().y);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                p.galley(rect.min, prefix_galley.clone(), prefix_col);
+                                let rx = rect.min.x + prefix_galley.size().x;
+                                p.galley(
+                                    Pos2::new(rx, rect.min.y),
+                                    rabit_galley.clone(),
+                                    rabit_col,
+                                );
+                                p.galley(
+                                    Pos2::new(rx + 0.65, rect.min.y),
+                                    rabit_galley,
+                                    rabit_col,
+                                );
+                            }
+                            resp.on_hover_text(tip);
+                        } else if let Some(dev_name) = hw_port_name {
+                            ui.label(
+                                egui::RichText::new(format!("MIDI: {}", dev_name))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(175, 182, 195)),
+                            );
                         } else {
-                            "MIDI: None".to_string()
-                        };
-                        ui.label(
-                            egui::RichText::new(midi_status)
-                                .size(11.0)
-                                .color(if local_file_active {
-                                    Color32::from_rgb(125, 232, 248)
-                                } else {
-                                    Color32::from_rgb(175, 182, 195)
-                                }),
-                        );
+                            ui.label(
+                                egui::RichText::new("MIDI: None")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(175, 182, 195)),
+                            );
+                        }
 
                         let now_ms = self.shared.elapsed_ms();
                         let last_g_ms = self

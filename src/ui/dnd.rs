@@ -104,6 +104,7 @@ impl RophSynthApp {
             || self.prompt_unsaved_exit
             || self.prompt_missing_midi_output
             || self.prompt_debug_enabled
+            || self.prompt_first_run_generaluser
     }
 
     pub(crate) fn resolve_drop_target(

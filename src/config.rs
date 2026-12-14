@@ -9,10 +9,28 @@ use std::time::Instant;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const APP_VERSION: &str = "2.5.0";
+pub(crate) const APP_VERSION: &str = "2.6.0";
 pub(crate) const NUM_CHANNELS: usize = 16;
 pub(crate) const HEADROOM_BOOST: f32 = 16.0;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+pub(crate) const EMBEDDED_GENERALUSER_SF2: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf2");
+pub(crate) const EMBEDDED_GENERALUSER_ID: &str = "<embedded:GeneralUser-GS>";
+pub(crate) const EMBEDDED_GENERALUSER_DISPLAY_NAME: &str = "GeneralUser GS (Built-in)";
+
+pub(crate) fn is_embedded_sf2_path(p: &Path) -> bool {
+    p == Path::new(EMBEDDED_GENERALUSER_ID)
+}
+
+pub(crate) fn format_sf2_display_name(p: &Path) -> String {
+    if is_embedded_sf2_path(p) {
+        EMBEDDED_GENERALUSER_DISPLAY_NAME.to_string()
+    } else {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SoundFont.sf2")
+            .to_string()
+    }
+}
 
 pub(crate) fn default_true() -> bool {
     true
@@ -37,6 +55,14 @@ pub(crate) fn default_note_dim_percent() -> u32 {
 pub(crate) struct AppConfig {
     #[serde(default)]
     pub(crate) debug: bool,
+    #[serde(default)]
+    pub(crate) firstrun: bool,
+    #[serde(default)]
+    pub(crate) always_load_generaluser_gs: bool,
+    #[serde(default)]
+    pub(crate) allow_rabit_pipe: bool,
+    #[serde(default = "default_true")]
+    pub(crate) rabit_ignore_other_midi: bool,
     #[serde(default = "default_true")]
     pub(crate) autosave_enabled: bool,
     #[serde(default = "default_autosave_minutes")]
@@ -81,6 +107,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             debug: false,
+            firstrun: false,
+            always_load_generaluser_gs: false,
+            allow_rabit_pipe: false,
+            rabit_ignore_other_midi: true,
             autosave_enabled: true,
             autosave_minutes: 5,
             bypass_cc_remap_for_local_midi: true,
@@ -718,6 +748,9 @@ pub(crate) struct SharedMixerState {
     pub(crate) is_recording: AtomicBool,
     pub(crate) bypass_cc_remap_local_midi: AtomicBool,
     pub(crate) save_midi_input_while_recording: AtomicBool,
+    pub(crate) allow_rabit_pipe: AtomicBool,
+    pub(crate) rabit_ignore_other_midi: AtomicBool,
+    pub(crate) rabit_connected: AtomicBool,
     pub(crate) note_fade_ms: AtomicU32,
     pub(crate) note_dim_after_ms: AtomicU32,
     pub(crate) note_dim_percent: AtomicU32,
@@ -771,6 +804,9 @@ impl SharedMixerState {
             is_recording: AtomicBool::new(false),
             bypass_cc_remap_local_midi: AtomicBool::new(cfg.bypass_cc_remap_for_local_midi),
             save_midi_input_while_recording: AtomicBool::new(cfg.save_midi_input_while_recording),
+            allow_rabit_pipe: AtomicBool::new(cfg.allow_rabit_pipe),
+            rabit_ignore_other_midi: AtomicBool::new(cfg.rabit_ignore_other_midi),
+            rabit_connected: AtomicBool::new(false),
             note_fade_ms: AtomicU32::new(cfg.note_fade_ms.min(1500)),
             note_dim_after_ms: AtomicU32::new(cfg.note_dim_after_ms.min(5000)),
             note_dim_percent: AtomicU32::new(cfg.note_dim_percent.min(100)),
@@ -856,10 +892,17 @@ pub(crate) enum ConfigDirTarget {
     Rec,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MidiSource {
+    Hardware,
+    Rabit,
+}
+
 pub(crate) struct IncomingMidiEvent {
     pub(crate) status: u8,
     pub(crate) data1: u8,
     pub(crate) data2: u8,
+    pub(crate) source: MidiSource,
 }
 
 #[derive(Clone)]

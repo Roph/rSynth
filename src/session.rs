@@ -314,9 +314,13 @@ impl RophSynthApp {
 
     pub(crate) fn apply_session_data(&mut self, data: &MixerSessionData) {
         if let Some(g_path) = &data.global_sf2_path {
-            let p = PathBuf::from(g_path);
-            if p.exists() {
-                self.load_global_sf2_from_path(p);
+            if g_path == EMBEDDED_GENERALUSER_ID {
+                self.load_embedded_generaluser_global();
+            } else {
+                let p = PathBuf::from(g_path);
+                if p.exists() {
+                    self.load_global_sf2_from_path(p);
+                }
             }
         }
 
@@ -403,11 +407,15 @@ impl RophSynthApp {
             }
 
             if let Some(c_sf2_str) = &ch_data.custom_sf2_path {
-                let p = PathBuf::from(c_sf2_str);
-                if p.exists() {
-                    self.load_channel_custom_sf2(ch, p);
+                if c_sf2_str == EMBEDDED_GENERALUSER_ID {
+                    self.load_embedded_generaluser_channel(ch);
                 } else {
-                    self.revert_channel_custom_sf2(ch);
+                    let p = PathBuf::from(c_sf2_str);
+                    if p.exists() {
+                        self.load_channel_custom_sf2(ch, p);
+                    } else {
+                        self.revert_channel_custom_sf2(ch);
+                    }
                 }
             } else {
                 self.revert_channel_custom_sf2(ch);

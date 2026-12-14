@@ -37,10 +37,9 @@ impl RophSynthApp {
 
                     let exp_name = self
                         .explorer_sf2_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("No SoundFont Loaded");
+                        .as_deref()
+                        .map(format_sf2_display_name)
+                        .unwrap_or_else(|| "No SoundFont Loaded".to_string());
                     ui.label(
                         egui::RichText::new(format!("Exploring: {}", exp_name))
                             .strong()

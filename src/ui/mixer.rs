@@ -448,9 +448,10 @@ impl RophSynthApp {
 
                         let mut hover_tip = format!("Ch {:02}: {}", ch + 1, preset_name);
                         if let Some(p) = &self.channel_custom_sf2_path[ch] {
-                            if let Some(fnm) = p.file_name().and_then(|s| s.to_str()) {
-                                hover_tip.push_str(&format!("\nCustom SF2: {}", fnm));
-                            }
+                            hover_tip.push_str(&format!(
+                                "\nCustom SF2: {}",
+                                format_sf2_display_name(p)
+                            ));
                         }
                         if let Some((lb, lp)) = self.channel_locked_preset[ch] {
                             hover_tip

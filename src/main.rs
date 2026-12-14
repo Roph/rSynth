@@ -4,6 +4,7 @@ mod audio_io;
 mod config;
 mod dsp;
 mod midi_engine;
+mod pipe;
 mod session;
 mod tbt;
 mod ui;
@@ -31,6 +32,7 @@ use crate::midi_engine::{
     enumerate_midi_output_devices, parse_standard_midi_file, spawn_midi_out_worker, AudioCmd,
     AudioThreadDsp, LoadedMidiSong, MidiOutCmd, RepeatMode, Sf2Catalog,
 };
+use crate::pipe::{spawn_rabit_pipe_server, PipeControl};
 use crate::session::{
     AutosaveFileData, EqPresetData, MixerSessionData, ReverbPresetData, VstPresetFileData,
 };
@@ -59,6 +61,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) selected_midi_port: Option<usize>,
     pub(crate) _midi_conn: Option<MidiInputConnection<()>>,
     pub(crate) midi_tx: Sender<IncomingMidiEvent>,
+    pub(crate) pipe_control: PipeControl,
 
     pub(crate) active_tab: ActiveTab,
     pub(crate) global_sf2: Option<Arc<SoundFont>>,
@@ -115,6 +118,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) prompt_unsaved_exit: bool,
     pub(crate) prompt_missing_midi_output: bool,
     pub(crate) prompt_debug_enabled: bool,
+    pub(crate) prompt_first_run_generaluser: bool,
     pub(crate) resume_play_after_output_prompt: bool,
     pub(crate) allow_close_now: bool,
 
@@ -160,6 +164,7 @@ impl RophSynthApp {
             cc11_gain_smooth: [1.0; NUM_CHANNELS],
             vel_trim_gain: [1.0; NUM_CHANNELS],
             active_notes: [[false; 128]; NUM_CHANNELS],
+            rabit_active_notes: [[false; 128]; NUM_CHANNELS],
             audition_notes: [false; 128],
             debug_watch_ch: None,
             reverbs: std::array::from_fn(|_| StereoReverb::new(initial_sr)),
@@ -255,6 +260,11 @@ impl RophSynthApp {
         };
 
         let debug_initial = config.debug;
+        let pipe_control = spawn_rabit_pipe_server(
+            Arc::clone(&shared),
+            midi_tx.clone(),
+            audio_tx.clone(),
+        );
         let mut app = Self {
             shared,
             audio_tx,
@@ -272,6 +282,7 @@ impl RophSynthApp {
             selected_midi_port: None,
             _midi_conn: None,
             midi_tx,
+            pipe_control,
             active_tab: ActiveTab::Mixer,
             global_sf2: None,
             global_sf2_path: None,
@@ -320,6 +331,7 @@ impl RophSynthApp {
             prompt_unsaved_exit: false,
             prompt_missing_midi_output: false,
             prompt_debug_enabled: debug_initial,
+            prompt_first_run_generaluser: false,
             resume_play_after_output_prompt: false,
             allow_close_now: false,
             drop_zones: UiDropZones::default(),
@@ -368,13 +380,15 @@ impl RophSynthApp {
         }
 
         let mut handled_cli_file = false;
-        if let Some(sess_path) = cli_session {
+        if let Some(sess_path) = cli_session.clone() {
             app.load_session_from_path(sess_path);
             handled_cli_file = true;
         }
-        if let Some(sf2_path) = cli_sf2 {
+        if let Some(sf2_path) = cli_sf2.clone() {
             app.load_global_sf2_from_path(sf2_path);
             handled_cli_file = true;
+        } else if app.config.always_load_generaluser_gs && app.global_sf2.is_none() {
+            app.load_embedded_generaluser_global();
         }
         if !cli_midi_paths.is_empty() {
             app.active_tab = ActiveTab::MidiPlayer;
@@ -383,6 +397,18 @@ impl RophSynthApp {
         }
         if handled_cli_file {
             app.prompt_resume_last_session = None;
+        }
+
+        if !app.config.firstrun {
+            if app.config.always_load_generaluser_gs
+                || cli_sf2.is_some()
+                || cli_session.is_some()
+            {
+                app.config.firstrun = true;
+                app.config.save();
+            } else {
+                app.prompt_first_run_generaluser = true;
+            }
         }
 
         Ok(app)
@@ -489,9 +515,12 @@ impl RophSynthApp {
             port,
             "RophSynthMidiPort",
             move |_stamp, msg, _| {
-                // Ignore external MIDI hardware while a local MIDI file is playing or paused
+                // Ignore external MIDI hardware while a local MIDI file is playing/paused,
+                // or while Rabit Direct Link is connected with exclusive input enabled.
                 if shared_ref.midi_playing.load(Ordering::Relaxed)
                     || shared_ref.midi_paused.load(Ordering::Relaxed)
+                    || (shared_ref.rabit_connected.load(Ordering::Relaxed)
+                        && shared_ref.rabit_ignore_other_midi.load(Ordering::Relaxed))
                 {
                     return;
                 }
@@ -513,6 +542,7 @@ impl RophSynthApp {
                             status,
                             data1: msg[1],
                             data2: if msg.len() >= 3 { msg[2] } else { 0 },
+                            source: MidiSource::Hardware,
                         });
                     }
                 }
@@ -551,6 +581,49 @@ impl RophSynthApp {
 
             AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
             self.config.save();
+        }
+    }
+
+    pub(crate) fn load_embedded_generaluser_global(&mut self) {
+        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
+        if let Ok(sf2) = SoundFont::new(&mut cursor) {
+            let arc_sf2 = Arc::new(sf2);
+            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+            let sentinel = PathBuf::from(EMBEDDED_GENERALUSER_ID);
+            let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
+                sf2: Arc::clone(&arc_sf2),
+            });
+
+            if self.explorer_sf2.is_none() || self.explorer_sf2_path == self.global_sf2_path {
+                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
+                self.explorer_sf2_path = Some(sentinel.clone());
+                self.explorer_catalog = cat.clone();
+                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+                self.explorer_selected_patch = 0;
+                self.sync_audition_synth();
+            }
+
+            self.global_sf2 = Some(arc_sf2);
+            self.global_sf2_path = Some(sentinel);
+            self.global_sf2_catalog = cat;
+        }
+    }
+
+    pub(crate) fn load_embedded_generaluser_channel(&mut self, ch: usize) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
+        if let Ok(sf2) = SoundFont::new(&mut cursor) {
+            let arc_sf2 = Arc::new(sf2);
+            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
+                ch,
+                sf2: Some(Arc::clone(&arc_sf2)),
+            });
+            self.channel_custom_sf2[ch] = Some(arc_sf2);
+            self.channel_custom_sf2_path[ch] = Some(PathBuf::from(EMBEDDED_GENERALUSER_ID));
+            self.channel_custom_catalog[ch] = Some(cat);
         }
     }
 
@@ -1638,6 +1711,7 @@ impl eframe::App for RophSynthApp {
         self.unload_all_master_vsts();
 
         let _ = self.midi_out_tx.send(MidiOutCmd::Close);
+        self.pipe_control.shutdown();
 
         self.clear_autosave_dirty_flag();
 

@@ -1,0 +1,439 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crossbeam_channel::Sender;
+
+use crate::config::{IncomingMidiEvent, MidiSource, SharedMixerState, NUM_CHANNELS};
+use crate::midi_engine::AudioCmd;
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use core::ffi::c_void;
+
+    pub(super) type Handle = *mut c_void;
+    pub(super) const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    pub(super) const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    pub(super) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    pub(super) const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    pub(super) const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    pub(super) const PIPE_WAIT: u32 = 0x0000_0000;
+    pub(super) const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+
+    pub(super) const ERROR_PIPE_CONNECTED: u32 = 535;
+    pub(super) const ERROR_IO_PENDING: u32 = 997;
+
+    pub(super) const WAIT_OBJECT_0: u32 = 0;
+    pub(super) const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    pub(super) struct Overlapped {
+        pub(super) internal: usize,
+        pub(super) internal_high: usize,
+        pub(super) offset: u32,
+        pub(super) offset_high: u32,
+        pub(super) h_event: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(super) fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut c_void,
+        ) -> Handle;
+        pub(super) fn ConnectNamedPipe(
+            h_named_pipe: Handle,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        pub(super) fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        pub(super) fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        pub(super) fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        pub(super) fn SetEvent(h_event: Handle) -> i32;
+        pub(super) fn ResetEvent(h_event: Handle) -> i32;
+        pub(super) fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> i32;
+        pub(super) fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        pub(super) fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        pub(super) fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const Handle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        pub(super) fn CloseHandle(h_object: Handle) -> i32;
+        pub(super) fn GetLastError() -> u32;
+    }
+}
+
+pub(crate) struct PipeControl {
+    shutdown: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    wake_event_raw: isize,
+    #[cfg(target_os = "windows")]
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeControl {
+    pub(crate) fn wake(&self) {
+        #[cfg(target_os = "windows")]
+        if self.wake_event_raw != 0 {
+            unsafe {
+                let _ = win32::SetEvent(self.wake_event_raw as win32::Handle);
+            }
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake();
+        #[cfg(target_os = "windows")]
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+        #[cfg(target_os = "windows")]
+        if self.wake_event_raw != 0 {
+            unsafe {
+                let _ = win32::CloseHandle(self.wake_event_raw as win32::Handle);
+            }
+            self.wake_event_raw = 0;
+        }
+    }
+}
+
+impl Drop for PipeControl {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_exact_overlapped(
+    pipe: win32::Handle,
+    buf: &mut [u8],
+    io_event: win32::Handle,
+    wake_event: win32::Handle,
+    shared: &SharedMixerState,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut total = 0usize;
+    while total < buf.len() {
+        if shutdown.load(Ordering::Acquire) || !shared.allow_rabit_pipe.load(Ordering::Relaxed) {
+            return false;
+        }
+        unsafe {
+            let _ = win32::ResetEvent(io_event);
+        }
+        let mut ov = win32::Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: io_event,
+        };
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            win32::ReadFile(
+                pipe,
+                buf[total..].as_mut_ptr(),
+                (buf.len() - total) as u32,
+                &mut bytes_read,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            if bytes_read == 0 {
+                return false;
+            }
+            total += bytes_read as usize;
+            continue;
+        }
+
+        let err = unsafe { win32::GetLastError() };
+        if err != win32::ERROR_IO_PENDING {
+            return false;
+        }
+
+        loop {
+            let handles = [io_event, wake_event];
+            let wait_res =
+                unsafe { win32::WaitForMultipleObjects(2, handles.as_ptr(), 0, win32::INFINITE) };
+            if wait_res == win32::WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                let res = unsafe { win32::GetOverlappedResult(pipe, &mut ov, &mut transferred, 0) };
+                if res == 0 || transferred == 0 {
+                    return false;
+                }
+                total += transferred as usize;
+                break;
+            } else if wait_res == win32::WAIT_OBJECT_0 + 1 {
+                if shutdown.load(Ordering::Acquire)
+                    || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
+                {
+                    unsafe {
+                        let _ = win32::CancelIoEx(pipe, &mut ov);
+                        let mut dummy = 0u32;
+                        let _ = win32::GetOverlappedResult(pipe, &mut ov, &mut dummy, 1);
+                    }
+                    return false;
+                }
+                // Unrelated wake (e.g. setting changed while pipe remains enabled); keep waiting
+            } else {
+                unsafe {
+                    let _ = win32::CancelIoEx(pipe, &mut ov);
+                    let mut dummy = 0u32;
+                    let _ = win32::GetOverlappedResult(pipe, &mut ov, &mut dummy, 1);
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_rabit_pipe_server(
+    shared: Arc<SharedMixerState>,
+    midi_tx: Sender<IncomingMidiEvent>,
+    audio_tx: Sender<AudioCmd>,
+) -> PipeControl {
+    use core::ptr::{null, null_mut};
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let wake_event = unsafe { win32::CreateEventW(null_mut(), 0, 0, null()) };
+    if wake_event.is_null() {
+        return PipeControl {
+            shutdown,
+            wake_event_raw: 0,
+            join_handle: None,
+        };
+    }
+
+    let wake_raw = wake_event as isize;
+    let shutdown_thread = Arc::clone(&shutdown);
+
+    let join_handle = std::thread::Builder::new()
+        .name("rsynth-midi-pipe".to_string())
+        .spawn(move || {
+            let wake_h = wake_raw as win32::Handle;
+            let io_event = unsafe { win32::CreateEventW(null_mut(), 1, 0, null()) };
+            if io_event.is_null() {
+                return;
+            }
+
+            let pipe_name: Vec<u16> = "\\\\.\\pipe\\rsynth-midi\0".encode_utf16().collect();
+
+            while !shutdown_thread.load(Ordering::Acquire) {
+                if !shared.allow_rabit_pipe.load(Ordering::Relaxed) {
+                    shared.rabit_connected.store(false, Ordering::Relaxed);
+                    unsafe {
+                        let _ = win32::WaitForSingleObject(wake_h, win32::INFINITE);
+                    }
+                    continue;
+                }
+
+                let pipe = unsafe {
+                    win32::CreateNamedPipeW(
+                        pipe_name.as_ptr(),
+                        win32::PIPE_ACCESS_INBOUND | win32::FILE_FLAG_OVERLAPPED,
+                        win32::PIPE_TYPE_BYTE | win32::PIPE_READMODE_BYTE | win32::PIPE_WAIT,
+                        win32::PIPE_UNLIMITED_INSTANCES,
+                        0,
+                        4096,
+                        50,
+                        null_mut(),
+                    )
+                };
+
+                if pipe == win32::INVALID_HANDLE_VALUE || pipe.is_null() {
+                    unsafe {
+                        let _ = win32::WaitForSingleObject(wake_h, 250);
+                    }
+                    continue;
+                }
+
+                unsafe {
+                    let _ = win32::ResetEvent(io_event);
+                }
+                let mut ov = win32::Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: io_event,
+                };
+
+                let conn_ret = unsafe { win32::ConnectNamedPipe(pipe, &mut ov) };
+                let mut connected = false;
+                if conn_ret != 0 {
+                    connected = true;
+                } else {
+                    let err = unsafe { win32::GetLastError() };
+                    if err == win32::ERROR_PIPE_CONNECTED {
+                        connected = true;
+                    } else if err == win32::ERROR_IO_PENDING {
+                        loop {
+                            let handles = [io_event, wake_h];
+                            let wait_res = unsafe {
+                                win32::WaitForMultipleObjects(
+                                    2,
+                                    handles.as_ptr(),
+                                    0,
+                                    win32::INFINITE,
+                                )
+                            };
+                            if wait_res == win32::WAIT_OBJECT_0 {
+                                let mut dummy = 0u32;
+                                connected = unsafe {
+                                    win32::GetOverlappedResult(pipe, &mut ov, &mut dummy, 0)
+                                } != 0;
+                                break;
+                            } else if wait_res == win32::WAIT_OBJECT_0 + 1 {
+                                if shutdown_thread.load(Ordering::Acquire)
+                                    || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
+                                {
+                                    unsafe {
+                                        let _ = win32::CancelIoEx(pipe, &mut ov);
+                                        let mut dummy = 0u32;
+                                        let _ = win32::GetOverlappedResult(
+                                            pipe, &mut ov, &mut dummy, 1,
+                                        );
+                                    }
+                                    break;
+                                }
+                            } else {
+                                unsafe {
+                                    let _ = win32::CancelIoEx(pipe, &mut ov);
+                                    let mut dummy = 0u32;
+                                    let _ =
+                                        win32::GetOverlappedResult(pipe, &mut ov, &mut dummy, 1);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if connected
+                    && !shutdown_thread.load(Ordering::Acquire)
+                    && shared.allow_rabit_pipe.load(Ordering::Relaxed)
+                {
+                    shared.rabit_connected.store(true, Ordering::Relaxed);
+                    let mut len_buf = [0u8; 1];
+                    let mut msg_buf = [0u8; 64];
+
+                    loop {
+                        if !read_exact_overlapped(
+                            pipe,
+                            &mut len_buf,
+                            io_event,
+                            wake_h,
+                            &shared,
+                            &shutdown_thread,
+                        ) {
+                            break;
+                        }
+                        let pkt_len = len_buf[0] as usize;
+                        if pkt_len == 0 || pkt_len > 63 {
+                            break;
+                        }
+                        if !read_exact_overlapped(
+                            pipe,
+                            &mut msg_buf[..pkt_len],
+                            io_event,
+                            wake_h,
+                            &shared,
+                            &shutdown_thread,
+                        ) {
+                            break;
+                        }
+
+                        if shared.midi_playing.load(Ordering::Relaxed)
+                            || shared.midi_paused.load(Ordering::Relaxed)
+                            || !shared.allow_rabit_pipe.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+
+                        if pkt_len >= 2 {
+                            let status = msg_buf[0];
+                            let status_hi = status & 0xF0;
+                            if (0x80..=0xE0).contains(&status_hi) {
+                                let now_ms = shared.elapsed_ms();
+                                shared
+                                    .global_midi_activity_ms
+                                    .store(now_ms, Ordering::Relaxed);
+                                let ch = (status & 0x0F) as usize;
+                                if ch < NUM_CHANNELS {
+                                    shared.channels[ch]
+                                        .midi_activity_ms
+                                        .store(now_ms, Ordering::Relaxed);
+                                }
+                                let _ = midi_tx.send(IncomingMidiEvent {
+                                    status,
+                                    data1: msg_buf[1],
+                                    data2: if pkt_len >= 3 { msg_buf[2] } else { 0 },
+                                    source: MidiSource::Rabit,
+                                });
+                            }
+                        }
+                    }
+
+                    shared.rabit_connected.store(false, Ordering::Relaxed);
+                    if !shutdown_thread.load(Ordering::Acquire) {
+                        let _ = audio_tx.send(AudioCmd::RabitDisconnectedPanic);
+                    }
+                    unsafe {
+                        let _ = win32::DisconnectNamedPipe(pipe);
+                    }
+                }
+
+                unsafe {
+                    let _ = win32::CloseHandle(pipe);
+                }
+            }
+
+            shared.rabit_connected.store(false, Ordering::Relaxed);
+            unsafe {
+                let _ = win32::CloseHandle(io_event);
+            }
+        })
+        .ok();
+
+    PipeControl {
+        shutdown,
+        wake_event_raw: wake_raw,
+        join_handle,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn spawn_rabit_pipe_server(
+    _shared: Arc<SharedMixerState>,
+    _midi_tx: Sender<IncomingMidiEvent>,
+    _audio_tx: Sender<AudioCmd>,
+) -> PipeControl {
+    PipeControl {
+        shutdown: Arc::new(AtomicBool::new(false)),
+    }
+}
