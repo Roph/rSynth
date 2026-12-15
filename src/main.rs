@@ -11,8 +11,7 @@ mod ui;
 mod vst;
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +20,7 @@ use std::time::Instant;
 use crossbeam_channel::{unbounded, Sender};
 use eframe::egui;
 use midir::{Ignore, MidiInput, MidiInputConnection};
-use rustysynth::SoundFont;
+use fluidsynth_rs::{parse_soundfont, SoundFont};
 
 use crate::audio_io::{
     build_and_start_audio_stream, enumerate_audio_output_devices, is_asio_available,
@@ -563,11 +562,10 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_global_sf2_from_path(&mut self, path: PathBuf) {
-        let Ok(file) = File::open(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
-        let mut reader = BufReader::new(file);
-        if let Ok(sf2) = SoundFont::new(&mut reader) {
+        if let Ok(sf2) = parse_soundfont(&bytes) {
             let arc_sf2 = Arc::new(sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
@@ -593,8 +591,7 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_embedded_generaluser_global(&mut self) {
-        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
-        if let Ok(sf2) = SoundFont::new(&mut cursor) {
+        if let Ok(sf2) = parse_soundfont(EMBEDDED_GENERALUSER_SF2) {
             let arc_sf2 = Arc::new(sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let sentinel = PathBuf::from(EMBEDDED_GENERALUSER_ID);
@@ -621,8 +618,7 @@ impl RophSynthApp {
         if ch >= NUM_CHANNELS {
             return;
         }
-        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
-        if let Ok(sf2) = SoundFont::new(&mut cursor) {
+        if let Ok(sf2) = parse_soundfont(EMBEDDED_GENERALUSER_SF2) {
             let arc_sf2 = Arc::new(sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
@@ -636,11 +632,10 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_channel_custom_sf2(&mut self, ch: usize, path: PathBuf) {
-        let Ok(file) = File::open(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
-        let mut reader = BufReader::new(file);
-        if let Ok(sf2) = SoundFont::new(&mut reader) {
+        if let Ok(sf2) = parse_soundfont(&bytes) {
             let arc_sf2 = Arc::new(sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
@@ -1012,9 +1007,8 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_explorer_sf2_from_path(&mut self, path: PathBuf) {
-        if let Ok(file) = File::open(&path) {
-            let mut reader = BufReader::new(file);
-            if let Ok(sf2) = SoundFont::new(&mut reader) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(sf2) = parse_soundfont(&bytes) {
                 let arc_sf2 = Arc::new(sf2);
                 let cat = Sf2Catalog::from_soundfont(&arc_sf2);
                 self.explorer_sf2 = Some(Arc::clone(&arc_sf2));

@@ -11,7 +11,22 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const APP_VERSION: &str = "2.6.1";
 pub(crate) const NUM_CHANNELS: usize = 16;
-pub(crate) const HEADROOM_BOOST: f32 = 16.0;
+/// Engine output gain fed to the fluidsynth-rs `Synth::set_master_volume`.
+/// 1.0 keeps the engine deep in its linear region: the calibration note's
+/// output peaks far below the engine limiter's threshold, so the engine
+/// adds no non-linearity of its own and the render-loop trim normalizes
+/// the level exactly as it did for rustysynth.
+pub(crate) const ENGINE_GAIN: f32 = 1.0;
+
+/// Net level trim replacing the old `1.0 / HEADROOM_BOOST` normalization.
+/// Measured with the fork's `gain_calibration_vs_rustysynth` test
+/// (GeneralUser-GS.sf2, key 60 vel 100, 1 s @ 44.1 kHz): rustysynth at
+/// gain 1.0 with rSynth's old 16.0 boost renders 0.848306 RMS; the engine
+/// at gain 1.0 renders 0.011816 RMS, i.e. 0.223x rustysynth's gain-1.0
+/// level (0.053019 RMS). Restoring the rustysynth-era output level needs
+/// a factor of 0.053019 / 0.011816 = 4.487. Provisional until the Windows
+/// calibration run confirms it (docs/MIGRATING_FROM_RUSTYSYNTH.md).
+pub(crate) const ENGINE_LEVEL_TRIM: f32 = 4.487;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 pub(crate) const EMBEDDED_GENERALUSER_SF2: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf2");
 pub(crate) const EMBEDDED_GENERALUSER_ID: &str = "<embedded:GeneralUser-GS>";
