@@ -26,6 +26,7 @@
 <p align="center">
  <img width="974" height="687" alt="image" src="https://github.com/user-attachments/assets/3cdebc9f-fe18-4623-9a8a-391a2e9de35a" />
 </p>
+
 - **16-Channel Mixer**
   - Independent stereo buses plus a Master bus with logarithmic faders, linkable L/R trim, equal-power panning, Mute / Solo / Limiter switches, and soft-knee or hard peak limiting.
   - Pre-fader (*Instrument*) and post-fader (*Output*) LED meters (`-60 dBFS` to `+6 dBFS`), clip indicators, per-channel MIDI activity LEDs, live CPU/RAM/polyphony monitoring.
