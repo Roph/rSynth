@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::*;
 use crate::midi_engine::{AudioCmd, RepeatMode};
-use crate::vst::{TrackVstSlot, VstCapturedState};
+use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState};
 use crate::RophSynthApp;
 
 pub(crate) fn default_reverb_feedback() -> f32 {
@@ -344,7 +344,7 @@ impl RophSynthApp {
         self.unload_all_master_vsts();
         for v in &data.master_vst_slots {
             let p = PathBuf::from(&v.dll_path);
-            if p.exists() {
+            if p.exists() && verify_static_vst2_dll(&p).is_ok() {
                 let id = self.next_vst_id;
                 self.next_vst_id += 1;
                 let byp = Arc::new(AtomicBool::new(v.bypassed));
@@ -433,7 +433,7 @@ impl RophSynthApp {
             self.unload_all_channel_vsts(ch);
             for v in &ch_data.vst_slots {
                 let p = PathBuf::from(&v.dll_path);
-                if p.exists() {
+                if p.exists() && verify_static_vst2_dll(&p).is_ok() {
                     let id = self.next_vst_id;
                     self.next_vst_id += 1;
                     let byp = Arc::new(AtomicBool::new(v.bypassed));

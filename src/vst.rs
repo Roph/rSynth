@@ -1,10 +1,15 @@
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 pub(crate) struct PeSectionHeader {
     virtual_size: u32,
     virtual_address: u32,
@@ -12,24 +17,28 @@ pub(crate) struct PeSectionHeader {
     pointer_to_raw_data: u32,
 }
 
+#[cfg(windows)]
 fn pe_read_bytes_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> Result<(), ()> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset)).map_err(|_| ())?;
     file.read_exact(buf).map_err(|_| ())
 }
 
+#[cfg(windows)]
 fn pe_read_u16_le(file: &mut std::fs::File, offset: u64) -> Result<u16, ()> {
     let mut b = [0u8; 2];
     pe_read_bytes_at(file, offset, &mut b)?;
     Ok(u16::from_le_bytes(b))
 }
 
+#[cfg(windows)]
 fn pe_read_u32_le(file: &mut std::fs::File, offset: u64) -> Result<u32, ()> {
     let mut b = [0u8; 4];
     pe_read_bytes_at(file, offset, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
+#[cfg(windows)]
 fn pe_rva_to_offset(rva: u32, sections: &[PeSectionHeader], file_len: u64) -> Option<u64> {
     for s in sections {
         let span = s.virtual_size.max(s.size_of_raw_data);
@@ -46,6 +55,7 @@ fn pe_rva_to_offset(rva: u32, sections: &[PeSectionHeader], file_len: u64) -> Op
 
 /// Statically inspects a .dll file's PE headers and Export Table on disk without
 /// loading it into the process or executing any code (`DllMain` is never invoked).
+#[cfg(windows)]
 pub(crate) fn verify_static_vst2_dll(path: &Path) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -184,6 +194,11 @@ pub(crate) fn verify_static_vst2_dll(path: &Path) -> Result<(), String> {
     Err("DLL does not export a VST2 entry point (VSTPluginMain / main).".to_string())
 }
 
+#[cfg(not(windows))]
+pub(crate) fn verify_static_vst2_dll(_path: &Path) -> Result<(), String> {
+    Err("VST2 plugin hosting is currently supported on Windows only (CLAP/VST3 planned).".to_string())
+}
+
 // ============================================================================
 // 64-BIT VST2 HOSTING, STATE SERIALIZATION & NATIVE WIN32 PLUGIN GUI MANAGER
 // ============================================================================
@@ -195,6 +210,7 @@ pub struct VstCapturedState {
     pub parameters: Vec<f32>,
 }
 
+#[cfg(windows)]
 #[allow(deprecated)]
 pub(crate) mod vst2_host {
     use super::*;
@@ -227,12 +243,16 @@ pub(crate) mod vst2_host {
         }
     }
 
+    const MAX_VST_BLOCK: usize = 2048;
+
     pub struct TrackVstSlot {
         pub id: u64,
         pub name: String,
         pub bypassed: Arc<AtomicBool>,
         _host: Arc<Mutex<SimpleVstHost>>,
         instance: PluginInstance,
+        num_in: usize,
+        num_out: usize,
         in_bufs: Vec<Vec<f32>>,
         out_bufs: Vec<Vec<f32>>,
         in_ptrs: Vec<*const f32>,
@@ -276,12 +296,14 @@ pub(crate) mod vst2_host {
 
             instance.init();
             instance.set_sample_rate(sample_rate);
-            instance.set_block_size(2048);
+            instance.set_block_size(MAX_VST_BLOCK as i64);
             instance.resume();
 
             let editor = instance.get_editor();
-            let num_in = (info.inputs.max(0) as usize).max(2);
-            let num_out = (info.outputs.max(0) as usize).max(2);
+            let num_in = info.inputs.max(0) as usize;
+            let num_out = info.outputs.max(0) as usize;
+            let buf_in = num_in.max(2);
+            let buf_out = num_out.max(2);
 
             Ok((
                 Self {
@@ -290,10 +312,12 @@ pub(crate) mod vst2_host {
                     bypassed,
                     _host: host,
                     instance,
-                    in_bufs: vec![vec![0.0; 2048]; num_in],
-                    out_bufs: vec![vec![0.0; 2048]; num_out],
-                    in_ptrs: vec![std::ptr::null(); num_in],
-                    out_ptrs: vec![std::ptr::null_mut(); num_out],
+                    num_in,
+                    num_out,
+                    in_bufs: vec![vec![0.0; MAX_VST_BLOCK]; buf_in],
+                    out_bufs: vec![vec![0.0; MAX_VST_BLOCK]; buf_out],
+                    in_ptrs: vec![std::ptr::null(); buf_in],
+                    out_ptrs: vec![std::ptr::null_mut(); buf_out],
                 },
                 editor,
             ))
@@ -357,61 +381,53 @@ pub(crate) mod vst2_host {
             if self.bypassed.load(Ordering::Relaxed) {
                 return;
             }
-            let frames = left.len();
-            let info = self.instance.get_info();
-            let num_in = info.inputs.max(0) as usize;
-            let num_out = info.outputs.max(0) as usize;
-            if num_in == 0 || num_out == 0 {
+            let total_frames = left.len().min(right.len());
+            let num_in = self.num_in;
+            let num_out = self.num_out;
+            if total_frames == 0 || num_in == 0 || num_out == 0 {
                 return;
             }
 
-            if self.in_bufs.len() < num_in {
-                self.in_bufs.resize_with(num_in, || vec![0.0; frames.max(2048)]);
-                self.in_ptrs.resize(num_in, std::ptr::null());
-            }
-            if self.out_bufs.len() < num_out {
-                self.out_bufs.resize_with(num_out, || vec![0.0; frames.max(2048)]);
-                self.out_ptrs.resize(num_out, std::ptr::null_mut());
-            }
+            let mut offset = 0;
+            while offset < total_frames {
+                let frames = (total_frames - offset).min(MAX_VST_BLOCK);
+                let l_slice = &mut left[offset..offset + frames];
+                let r_slice = &mut right[offset..offset + frames];
 
-            for (ch_idx, buf) in self.in_bufs.iter_mut().take(num_in).enumerate() {
-                if buf.len() < frames {
-                    buf.resize(frames, 0.0);
+                for (ch_idx, buf) in self.in_bufs.iter_mut().take(num_in).enumerate() {
+                    if ch_idx == 0 {
+                        buf[..frames].copy_from_slice(l_slice);
+                    } else if ch_idx == 1 {
+                        buf[..frames].copy_from_slice(r_slice);
+                    } else {
+                        buf[..frames].fill(0.0);
+                    }
+                    self.in_ptrs[ch_idx] = buf.as_ptr();
                 }
-                if ch_idx == 0 {
-                    buf[..frames].copy_from_slice(left);
-                } else if ch_idx == 1 {
-                    buf[..frames].copy_from_slice(right);
-                } else {
+
+                for (ch_idx, buf) in self.out_bufs.iter_mut().take(num_out).enumerate() {
                     buf[..frames].fill(0.0);
+                    self.out_ptrs[ch_idx] = buf.as_mut_ptr();
                 }
-                self.in_ptrs[ch_idx] = buf.as_ptr();
-            }
 
-            for (ch_idx, buf) in self.out_bufs.iter_mut().take(num_out).enumerate() {
-                if buf.len() < frames {
-                    buf.resize(frames, 0.0);
+                unsafe {
+                    let mut audio_buf = AudioBuffer::from_raw(
+                        num_in,
+                        num_out,
+                        self.in_ptrs.as_mut_ptr(),
+                        self.out_ptrs.as_mut_ptr(),
+                        frames,
+                    );
+                    self.instance.process(&mut audio_buf);
                 }
-                buf[..frames].fill(0.0);
-                self.out_ptrs[ch_idx] = buf.as_mut_ptr();
-            }
 
-            unsafe {
-                let mut audio_buf = AudioBuffer::from_raw(
-                    num_in,
-                    num_out,
-                    self.in_ptrs.as_mut_ptr(),
-                    self.out_ptrs.as_mut_ptr(),
-                    frames,
-                );
-                self.instance.process(&mut audio_buf);
-            }
-
-            left.copy_from_slice(&self.out_bufs[0][..frames]);
-            if num_out >= 2 {
-                right.copy_from_slice(&self.out_bufs[1][..frames]);
-            } else {
-                right.copy_from_slice(&self.out_bufs[0][..frames]);
+                l_slice.copy_from_slice(&self.out_bufs[0][..frames]);
+                if num_out >= 2 {
+                    r_slice.copy_from_slice(&self.out_bufs[1][..frames]);
+                } else {
+                    r_slice.copy_from_slice(&self.out_bufs[0][..frames]);
+                }
+                offset += frames;
             }
         }
     }
@@ -624,6 +640,59 @@ pub(crate) mod vst2_host {
                 }
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) mod vst2_host {
+    use super::*;
+    use std::sync::Arc;
+
+    pub struct TrackVstSlot {
+        pub id: u64,
+        pub name: String,
+    }
+
+    impl TrackVstSlot {
+        pub fn load(
+            _id: u64,
+            _path: &Path,
+            _sample_rate: f32,
+            _bypassed: Arc<AtomicBool>,
+        ) -> Result<(Self, Option<()>), String> {
+            Err(
+                "VST2 plugin hosting is currently supported on Windows only (CLAP/VST3 planned)."
+                    .to_string(),
+            )
+        }
+
+        pub fn shutdown_and_drop(self) {}
+
+        pub fn set_sample_rate(&mut self, _sample_rate: f32) {}
+
+        pub fn capture_state(&mut self) -> VstCapturedState {
+            VstCapturedState::default()
+        }
+
+        pub fn apply_state(&mut self, _state: &VstCapturedState) {}
+
+        pub fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+    }
+
+    pub struct VstGuiManager;
+
+    impl VstGuiManager {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn register_editor(&mut self, _slot_id: u64, _name: String, _editor: ()) {}
+
+        pub fn destroy_slot_editor(&mut self, _slot_id: u64) {}
+
+        pub fn open_editor(&mut self, _slot_id: u64) {}
+
+        pub fn pump_idle(&mut self) {}
     }
 }
 

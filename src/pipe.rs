@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
@@ -18,7 +20,8 @@ mod win32 {
     pub(super) const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     pub(super) const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     pub(super) const PIPE_WAIT: u32 = 0x0000_0000;
-    pub(super) const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    pub(super) const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    pub(super) const MAX_PIPE_INSTANCES: u32 = 16;
 
     pub(super) const ERROR_PIPE_CONNECTED: u32 = 535;
     pub(super) const ERROR_IO_PENDING: u32 = 997;
@@ -86,12 +89,29 @@ mod win32 {
     }
 }
 
+#[cfg(unix)]
+pub(crate) const VIRTUAL_MIDI_PORT_NAME: &str = "rSynth";
+
+pub(crate) fn is_own_virtual_midi_port_name(name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        name == VIRTUAL_MIDI_PORT_NAME || name.starts_with("rSynth:")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 pub(crate) struct PipeControl {
     shutdown: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     wake_event_raw: isize,
     #[cfg(target_os = "windows")]
     join_handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    virtual_midi_conn: Option<midir::MidiInputConnection<()>>,
 }
 
 impl PipeControl {
@@ -117,6 +137,10 @@ impl PipeControl {
                 let _ = win32::CloseHandle(self.wake_event_raw as win32::Handle);
             }
             self.wake_event_raw = 0;
+        }
+        #[cfg(unix)]
+        if let Some(conn) = self.virtual_midi_conn.take() {
+            conn.close();
         }
     }
 }
@@ -375,8 +399,11 @@ pub(crate) fn spawn_rabit_pipe_server(
                     win32::CreateNamedPipeW(
                         pipe_name.as_ptr(),
                         win32::PIPE_ACCESS_INBOUND | win32::FILE_FLAG_OVERLAPPED,
-                        win32::PIPE_TYPE_BYTE | win32::PIPE_READMODE_BYTE | win32::PIPE_WAIT,
-                        win32::PIPE_UNLIMITED_INSTANCES,
+                        win32::PIPE_TYPE_BYTE
+                            | win32::PIPE_READMODE_BYTE
+                            | win32::PIPE_WAIT
+                            | win32::PIPE_REJECT_REMOTE_CLIENTS,
+                        win32::MAX_PIPE_INSTANCES,
                         0,
                         4096,
                         50,
@@ -524,7 +551,83 @@ pub(crate) fn spawn_rabit_pipe_server(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+pub(crate) fn spawn_rabit_pipe_server(
+    shared: Arc<SharedMixerState>,
+    midi_tx: Sender<IncomingMidiEvent>,
+    _audio_tx: Sender<AudioCmd>,
+) -> PipeControl {
+    use midir::os::unix::VirtualInput;
+    use midir::{Ignore, MidiInput};
+
+    let virtual_midi_conn = match MidiInput::new(VIRTUAL_MIDI_PORT_NAME) {
+        Ok(mut midi_in) => {
+            midi_in.ignore(Ignore::None);
+            let shared_cb = Arc::clone(&shared);
+            match midi_in.create_virtual(
+                VIRTUAL_MIDI_PORT_NAME,
+                move |_stamp, msg, _| {
+                    if shared_cb.midi_playing.load(Ordering::Relaxed)
+                        || shared_cb.midi_paused.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    if msg.len() >= 2 {
+                        let status = msg[0];
+                        let status_hi = status & 0xF0;
+                        if (0x80..=0xE0).contains(&status_hi) {
+                            let now_ms = shared_cb.elapsed_ms();
+                            shared_cb
+                                .global_midi_activity_ms
+                                .store(now_ms, Ordering::Relaxed);
+                            let ch = (status & 0x0F) as usize;
+                            if ch < NUM_CHANNELS {
+                                shared_cb.channels[ch]
+                                    .midi_activity_ms
+                                    .store(now_ms, Ordering::Relaxed);
+                            }
+                            let _ = midi_tx.send(IncomingMidiEvent {
+                                status,
+                                data1: msg[1],
+                                data2: if msg.len() >= 3 { msg[2] } else { 0 },
+                                source: MidiSource::Hardware,
+                            });
+                        }
+                    }
+                },
+                (),
+            ) {
+                Ok(conn) => {
+                    if shared.debug.is_enabled() {
+                        shared.debug.log(&format!(
+                            "[MIDI] Created native virtual MIDI input port '{}'",
+                            VIRTUAL_MIDI_PORT_NAME
+                        ));
+                    }
+                    Some(conn)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "rSynth: failed to create virtual MIDI input port '{}': {}",
+                        VIRTUAL_MIDI_PORT_NAME, e
+                    );
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("rSynth: failed to initialize virtual MIDI input: {}", e);
+            None
+        }
+    };
+
+    PipeControl {
+        shutdown: Arc::new(AtomicBool::new(false)),
+        virtual_midi_conn,
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(unix)))]
 pub(crate) fn spawn_rabit_pipe_server(
     _shared: Arc<SharedMixerState>,
     _midi_tx: Sender<IncomingMidiEvent>,

@@ -84,6 +84,19 @@ impl CombFilter {
         }
         output
     }
+
+    #[inline]
+    pub(crate) fn process_damped_delay(&mut self, input: f32, damp1: f32, damp2: f32) -> f32 {
+        let delayed = self.buffer[self.idx];
+        let filtered = delayed * damp2 + self.filter_store * damp1;
+        self.filter_store = if filtered.abs() < 1.0e-20 { 0.0 } else { filtered };
+        self.buffer[self.idx] = if input.abs() < 1.0e-20 { 0.0 } else { input };
+        self.idx += 1;
+        if self.idx >= self.buffer.len() {
+            self.idx = 0;
+        }
+        self.filter_store
+    }
 }
 
 pub(crate) struct AllpassFilter {
@@ -102,8 +115,9 @@ impl AllpassFilter {
     #[inline]
     pub(crate) fn process_with_gain(&mut self, input: f32, gain: f32) -> f32 {
         let buf_out = self.buffer[self.idx];
-        let output = -input + buf_out;
-        self.buffer[self.idx] = input + buf_out * gain;
+        let v = input + buf_out * gain;
+        let output = buf_out - v * gain;
+        self.buffer[self.idx] = if v.abs() < 1.0e-20 { 0.0 } else { v };
         self.idx += 1;
         if self.idx >= self.buffer.len() {
             self.idx = 0;
@@ -281,12 +295,12 @@ impl StereoReverb {
                     let tank_in_r = diff + self.plate_state_l * decay;
 
                     let ap_l1 = self.plate_tank_ap_l[0].process_with_gain(tank_in_l, -0.70);
-                    let dl_l = self.plate_delay_l.process(ap_l1, 0.0, damp1, damp2);
+                    let dl_l = self.plate_delay_l.process_damped_delay(ap_l1, damp1, damp2);
                     let out_l = self.plate_tank_ap_l[1].process_with_gain(dl_l, 0.50);
                     self.plate_state_l = out_l;
 
                     let ap_r1 = self.plate_tank_ap_r[0].process_with_gain(tank_in_r, -0.70);
-                    let dl_r = self.plate_delay_r.process(ap_r1, 0.0, damp1, damp2);
+                    let dl_r = self.plate_delay_r.process_damped_delay(ap_r1, damp1, damp2);
                     let out_r = self.plate_tank_ap_r[1].process_with_gain(dl_r, 0.50);
                     self.plate_state_r = out_r;
 

@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const APP_VERSION: &str = "2.6.1";
 pub(crate) const NUM_CHANNELS: usize = 16;
-pub(crate) const HEADROOM_BOOST: f32 = 16.0;
+pub(crate) const SYNTH_GAIN: f32 = 1.0;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
-pub(crate) const EMBEDDED_GENERALUSER_SF2: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf2");
+pub(crate) const EMBEDDED_GENERALUSER_SF3: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf3");
 pub(crate) const EMBEDDED_GENERALUSER_ID: &str = "<embedded:GeneralUser-GS>";
 pub(crate) const EMBEDDED_GENERALUSER_DISPLAY_NAME: &str = "GeneralUser GS (Built-in)";
 
@@ -136,6 +136,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub(crate) fn data_dir() -> PathBuf {
+        #[cfg(target_os = "windows")]
         let base = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -143,7 +144,24 @@ impl AppConfig {
                 std::env::var_os("LOCALAPPDATA")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
-            })
+            });
+
+        #[cfg(target_os = "macos")]
+        let base = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"));
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            });
+
+        let base = base
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
@@ -342,20 +360,36 @@ impl DebugLogger {
 }
 
 // ============================================================================
-// WINDOWS MESSAGEBOX, EMBEDDED LOGO ICON, FILE NAMING & TELEMETRY HELPERS
+// PLATFORM DIALOGS, FILE MANAGER, EMBEDDED LOGO ICON & TELEMETRY HELPERS
 // ============================================================================
 pub(crate) fn show_windows_error_dialog(title: &str, message: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            msg_w.as_ptr(),
-            title_w.as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                msg_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
+    #[cfg(not(windows))]
+    {
+        eprintln!("[{}] {}", title, message);
+    }
+}
+
+pub(crate) fn open_directory_in_file_manager(path: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
 pub(crate) fn install_panic_hook() {
@@ -425,10 +459,15 @@ pub(crate) fn build_app_icon() -> egui::IconData {
 
 pub(crate) struct ProcessTelemetry {
     pub(crate) last_sample: Instant,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) prev_sys_idle: u64,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) prev_sys_kernel: u64,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) prev_sys_user: u64,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) prev_proc_kernel: u64,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) prev_proc_user: u64,
     pub(crate) cpu_percent: f32,
     pub(crate) ram_mb: f32,
@@ -438,10 +477,15 @@ impl ProcessTelemetry {
     pub(crate) fn new() -> Self {
         let mut s = Self {
             last_sample: Instant::now() - std::time::Duration::from_secs(2),
+            #[cfg(any(windows, target_os = "linux"))]
             prev_sys_idle: 0,
+            #[cfg(any(windows, target_os = "linux"))]
             prev_sys_kernel: 0,
+            #[cfg(any(windows, target_os = "linux"))]
             prev_sys_user: 0,
+            #[cfg(any(windows, target_os = "linux"))]
             prev_proc_kernel: 0,
+            #[cfg(any(windows, target_os = "linux"))]
             prev_proc_user: 0,
             cpu_percent: 0.0,
             ram_mb: 0.0,
@@ -456,92 +500,145 @@ impl ProcessTelemetry {
         }
         self.last_sample = Instant::now();
 
-        #[repr(C)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-        impl FileTime {
-            fn to_u64(&self) -> u64 {
-                ((self.high as u64) << 32) | (self.low as u64)
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct FileTime {
+                low: u32,
+                high: u32,
+            }
+            impl FileTime {
+                fn to_u64(&self) -> u64 {
+                    ((self.high as u64) << 32) | (self.low as u64)
+                }
+            }
+
+            #[repr(C)]
+            struct ProcessMemoryCounters {
+                cb: u32,
+                page_fault_count: u32,
+                peak_working_set_size: usize,
+                working_set_size: usize,
+                quota_peak_paged_pool_usage: usize,
+                quota_paged_pool_usage: usize,
+                quota_peak_non_paged_pool_usage: usize,
+                quota_non_paged_pool_usage: usize,
+                pagefile_usage: usize,
+                peak_pagefile_usage: usize,
+            }
+
+            extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn GetSystemTimes(
+                    idle: *mut FileTime,
+                    kernel: *mut FileTime,
+                    user: *mut FileTime,
+                ) -> i32;
+                fn GetProcessTimes(
+                    process: *mut std::ffi::c_void,
+                    creation: *mut FileTime,
+                    exit: *mut FileTime,
+                    kernel: *mut FileTime,
+                    user: *mut FileTime,
+                ) -> i32;
+                fn K32GetProcessMemoryInfo(
+                    process: *mut std::ffi::c_void,
+                    ppsmem_counters: *mut ProcessMemoryCounters,
+                    cb: u32,
+                ) -> i32;
+            }
+
+            unsafe {
+                let proc = GetCurrentProcess();
+                let mut idle = FileTime { low: 0, high: 0 };
+                let mut sys_k = FileTime { low: 0, high: 0 };
+                let mut sys_u = FileTime { low: 0, high: 0 };
+                let mut c_t = FileTime { low: 0, high: 0 };
+                let mut e_t = FileTime { low: 0, high: 0 };
+                let mut proc_k = FileTime { low: 0, high: 0 };
+                let mut proc_u = FileTime { low: 0, high: 0 };
+
+                if GetSystemTimes(&mut idle, &mut sys_k, &mut sys_u) != 0
+                    && GetProcessTimes(proc, &mut c_t, &mut e_t, &mut proc_k, &mut proc_u) != 0
+                {
+                    let si = idle.to_u64();
+                    let sk = sys_k.to_u64();
+                    let su = sys_u.to_u64();
+                    let pk = proc_k.to_u64();
+                    let pu = proc_u.to_u64();
+
+                    if self.prev_sys_kernel > 0 {
+                        let sys_total = (sk.saturating_sub(self.prev_sys_kernel))
+                            + (su.saturating_sub(self.prev_sys_user));
+                        let proc_total = (pk.saturating_sub(self.prev_proc_kernel))
+                            + (pu.saturating_sub(self.prev_proc_user));
+                        if sys_total > 0 {
+                            self.cpu_percent = ((proc_total as f64 / sys_total as f64) * 100.0)
+                                .clamp(0.0, 100.0) as f32;
+                        }
+                    }
+                    self.prev_sys_idle = si;
+                    self.prev_sys_kernel = sk;
+                    self.prev_sys_user = su;
+                    self.prev_proc_kernel = pk;
+                    self.prev_proc_user = pu;
+                }
+
+                let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
+                pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+                if K32GetProcessMemoryInfo(proc, &mut pmc, pmc.cb) != 0 {
+                    self.ram_mb = pmc.working_set_size as f32 / (1024.0 * 1024.0);
+                }
             }
         }
 
-        #[repr(C)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-
-        extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            fn GetSystemTimes(
-                idle: *mut FileTime,
-                kernel: *mut FileTime,
-                user: *mut FileTime,
-            ) -> i32;
-            fn GetProcessTimes(
-                process: *mut std::ffi::c_void,
-                creation: *mut FileTime,
-                exit: *mut FileTime,
-                kernel: *mut FileTime,
-                user: *mut FileTime,
-            ) -> i32;
-            fn K32GetProcessMemoryInfo(
-                process: *mut std::ffi::c_void,
-                ppsmem_counters: *mut ProcessMemoryCounters,
-                cb: u32,
-            ) -> i32;
-        }
-
-        unsafe {
-            let proc = GetCurrentProcess();
-            let mut idle = FileTime { low: 0, high: 0 };
-            let mut sys_k = FileTime { low: 0, high: 0 };
-            let mut sys_u = FileTime { low: 0, high: 0 };
-            let mut c_t = FileTime { low: 0, high: 0 };
-            let mut e_t = FileTime { low: 0, high: 0 };
-            let mut proc_k = FileTime { low: 0, high: 0 };
-            let mut proc_u = FileTime { low: 0, high: 0 };
-
-            if GetSystemTimes(&mut idle, &mut sys_k, &mut sys_u) != 0
-                && GetProcessTimes(proc, &mut c_t, &mut e_t, &mut proc_k, &mut proc_u) != 0
-            {
-                let si = idle.to_u64();
-                let sk = sys_k.to_u64();
-                let su = sys_u.to_u64();
-                let pk = proc_k.to_u64();
-                let pu = proc_u.to_u64();
-
-                if self.prev_sys_kernel > 0 {
-                    let sys_total = (sk.saturating_sub(self.prev_sys_kernel))
-                        + (su.saturating_sub(self.prev_sys_user));
-                    let proc_total = (pk.saturating_sub(self.prev_proc_kernel))
-                        + (pu.saturating_sub(self.prev_proc_user));
-                    if sys_total > 0 {
-                        self.cpu_percent =
-                            ((proc_total as f64 / sys_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = fs::read_to_string("/proc/stat") {
+                if let Some(cpu_line) = stat.lines().next() {
+                    let sys_total: u64 = cpu_line
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|v| v.parse::<u64>().ok())
+                        .sum();
+                    if let Ok(pstat) = fs::read_to_string("/proc/self/stat") {
+                        if let Some(after_comm) = pstat.rfind(") ") {
+                            let fields: Vec<&str> =
+                                pstat[after_comm + 2..].split_whitespace().collect();
+                            if fields.len() >= 13 {
+                                let utime = fields[11].parse::<u64>().unwrap_or(0);
+                                let stime = fields[12].parse::<u64>().unwrap_or(0);
+                                if self.prev_sys_kernel > 0 {
+                                    let d_sys = sys_total.saturating_sub(self.prev_sys_kernel);
+                                    let d_proc = (utime.saturating_sub(self.prev_proc_user))
+                                        + (stime.saturating_sub(self.prev_proc_kernel));
+                                    if d_sys > 0 {
+                                        self.cpu_percent = ((d_proc as f64 / d_sys as f64) * 100.0)
+                                            .clamp(0.0, 100.0)
+                                            as f32;
+                                    }
+                                }
+                                self.prev_sys_idle = 0;
+                                self.prev_sys_kernel = sys_total;
+                                self.prev_sys_user = 0;
+                                self.prev_proc_user = utime;
+                                self.prev_proc_kernel = stime;
+                            }
+                        }
                     }
                 }
-                self.prev_sys_idle = si;
-                self.prev_sys_kernel = sk;
-                self.prev_sys_user = su;
-                self.prev_proc_kernel = pk;
-                self.prev_proc_user = pu;
             }
-
-            let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
-            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-            if K32GetProcessMemoryInfo(proc, &mut pmc, pmc.cb) != 0 {
-                self.ram_mb = pmc.working_set_size as f32 / (1024.0 * 1024.0);
+            if let Ok(status) = fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:") {
+                        if let Some(kb_str) = rest.split_whitespace().next() {
+                            if let Ok(kb) = kb_str.parse::<f32>() {
+                                self.ram_mb = kb / 1024.0;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
     }

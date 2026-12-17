@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crossbeam_channel::{unbounded, Sender};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
-use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use rsynth_sf::{BankSelect, Interpolation, Settings, SoundFont, Synth};
 use serde::{Deserialize, Serialize};
 
 use crate::config::*;
@@ -253,36 +253,15 @@ impl Sf2Catalog {
     pub(crate) fn from_soundfont(sf2: &SoundFont) -> Self {
         let mut banks_set = BTreeSet::new();
         let mut presets = HashMap::new();
-        let instruments = sf2.get_instruments();
 
-        for preset in sf2.get_presets() {
-            let bank = preset.get_bank_number().max(0) as u16;
-            let patch = preset.get_patch_number().clamp(0, 127) as u8;
+        for preset in sf2.presets() {
+            let bank = preset.bank;
+            let patch = preset.program.min(127) as u8;
             banks_set.insert(bank);
 
-            let mut zones: Vec<(u8, u8)> = Vec::new();
-            for p_reg in preset.get_regions() {
-                let p_lo = p_reg.get_key_range_start().clamp(0, 127) as u8;
-                let p_hi = p_reg.get_key_range_end().clamp(0, 127) as u8;
-                let inst_idx = p_reg.get_instrument_id();
-                if inst_idx < instruments.len() {
-                    let inst = &instruments[inst_idx];
-                    for i_reg in inst.get_regions() {
-                        let i_lo = i_reg.get_key_range_start().clamp(0, 127) as u8;
-                        let i_hi = i_reg.get_key_range_end().clamp(0, 127) as u8;
-                        let lo = p_lo.max(i_lo);
-                        let hi = p_hi.min(i_hi);
-                        if lo <= hi {
-                            zones.push((lo, hi));
-                        }
-                    }
-                } else if p_lo <= p_hi {
-                    zones.push((p_lo, p_hi));
-                }
-            }
-
-            zones.sort_by_key(|z| (z.0, z.1));
-            zones.dedup();
+            let mut zones = sf2
+                .preset_key_zones(bank, preset.program)
+                .unwrap_or_default();
             if zones.is_empty() {
                 zones.push((0, 127));
             }
@@ -290,7 +269,7 @@ impl Sf2Catalog {
             presets.insert(
                 (bank, patch),
                 Sf2PresetMetadata {
-                    name: preset.get_name().trim().to_string(),
+                    name: preset.name.trim().to_string(),
                     bank,
                     patch,
                     key_zones: zones,
@@ -307,96 +286,6 @@ impl Sf2Catalog {
     }
 }
 
-pub(crate) fn compute_zone_safe_velocity(
-    sf2: &SoundFont,
-    bank: u16,
-    patch: u8,
-    key: u8,
-    raw_vel: u8,
-) -> (u8, f32) {
-    if raw_vel == 0 {
-        return (0, 1.0);
-    }
-
-    let instruments = sf2.get_instruments();
-    let Some(preset) = sf2
-        .get_presets()
-        .iter()
-        .find(|p| p.get_bank_number() == bank as i32 && p.get_patch_number() == patch as i32)
-        .or_else(|| {
-            sf2.get_presets()
-                .iter()
-                .find(|p| p.get_bank_number() == 0 && p.get_patch_number() == patch as i32)
-        })
-    else {
-        let min_v = 14u8;
-        if raw_vel < min_v {
-            let gain = (raw_vel as f32 / min_v as f32).powi(2);
-            return (min_v, gain);
-        }
-        return (raw_vel, 1.0);
-    };
-
-    let mut max_zone_att_db = 0.0_f32;
-    let mut strict_vel_cap = 127u8;
-    let mut found_zone = false;
-
-    for p_reg in preset.get_regions() {
-        let p_klo = p_reg.get_key_range_start();
-        let p_khi = p_reg.get_key_range_end();
-        let p_vlo = p_reg.get_velocity_range_start();
-        let p_vhi = p_reg.get_velocity_range_end();
-        if (key as i32) < p_klo
-            || (key as i32) > p_khi
-            || (raw_vel as i32) < p_vlo
-            || (raw_vel as i32) > p_vhi
-        {
-            continue;
-        }
-        let p_att = p_reg.get_initial_attenuation();
-        let inst_idx = p_reg.get_instrument_id();
-        if inst_idx < instruments.len() {
-            let inst = &instruments[inst_idx];
-            for i_reg in inst.get_regions() {
-                let i_klo = i_reg.get_key_range_start();
-                let i_khi = i_reg.get_key_range_end();
-                let i_vlo = i_reg.get_velocity_range_start();
-                let i_vhi = i_reg.get_velocity_range_end();
-                if (key as i32) >= i_klo
-                    && (key as i32) <= i_khi
-                    && (raw_vel as i32) >= i_vlo
-                    && (raw_vel as i32) <= i_vhi
-                {
-                    found_zone = true;
-                    let zone_att = (p_att + i_reg.get_initial_attenuation()).max(0.0);
-                    max_zone_att_db = max_zone_att_db.max(zone_att);
-                    let zone_hi = p_vhi.min(i_vhi).clamp(1, 127) as u8;
-                    strict_vel_cap = strict_vel_cap.min(zone_hi);
-                }
-            }
-        }
-    }
-
-    if !found_zone {
-        return (raw_vel, 1.0);
-    }
-
-    let allowed_vel_att = (58.0 - max_zone_att_db).max(6.0);
-    let required_min_vel = (127.0 * 10.0_f32.powf(-allowed_vel_att / 40.0)).ceil() as u8;
-
-    let target_vel = required_min_vel
-        .min(strict_vel_cap)
-        .max(raw_vel)
-        .clamp(1, 127);
-
-    if target_vel > raw_vel {
-        let gain = (raw_vel as f32 / target_vel as f32).powi(2);
-        (target_vel, gain)
-    } else {
-        (raw_vel, 1.0)
-    }
-}
-
 pub(crate) fn inspect_sf2_note_zones(
     sf2: &SoundFont,
     bank: u16,
@@ -404,81 +293,51 @@ pub(crate) fn inspect_sf2_note_zones(
     key: u8,
     vel: u8,
 ) -> String {
-    let instruments = sf2.get_instruments();
-    let Some(preset) = sf2
-        .get_presets()
-        .iter()
-        .find(|p| p.get_bank_number() == bank as i32 && p.get_patch_number() == patch as i32)
-        .or_else(|| {
-            sf2.get_presets()
-                .iter()
-                .find(|p| p.get_bank_number() == 0 && p.get_patch_number() == patch as i32)
-        })
-    else {
+    let program = u16::from(patch);
+    let (resolved_bank, preset_name) = if let Some(name) = sf2.preset_name(bank, program) {
+        (bank, name)
+    } else if bank != 0 {
+        if let Some(name) = sf2.preset_name(0, program) {
+            (0, name)
+        } else {
+            return format!("No preset found for B{}:P{}", bank, patch);
+        }
+    } else {
         return format!("No preset found for B{}:P{}", bank, patch);
     };
 
-    let mut matches = Vec::new();
-    for p_reg in preset.get_regions() {
-        let p_klo = p_reg.get_key_range_start();
-        let p_khi = p_reg.get_key_range_end();
-        let p_vlo = p_reg.get_velocity_range_start();
-        let p_vhi = p_reg.get_velocity_range_end();
-        if (key as i32) < p_klo
-            || (key as i32) > p_khi
-            || (vel as i32) < p_vlo
-            || (vel as i32) > p_vhi
-        {
-            continue;
-        }
-        let p_att = p_reg.get_initial_attenuation();
-        let inst_idx = p_reg.get_instrument_id();
-        if inst_idx < instruments.len() {
-            let inst = &instruments[inst_idx];
-            for i_reg in inst.get_regions() {
-                let i_klo = i_reg.get_key_range_start();
-                let i_khi = i_reg.get_key_range_end();
-                let i_vlo = i_reg.get_velocity_range_start();
-                let i_vhi = i_reg.get_velocity_range_end();
-                if (key as i32) >= i_klo
-                    && (key as i32) <= i_khi
-                    && (vel as i32) >= i_vlo
-                    && (vel as i32) <= i_vhi
-                {
-                    let i_att = i_reg.get_initial_attenuation();
-                    let vel_att = if vel > 0 {
-                        -40.0 * ((vel as f32) / 127.0).log10()
-                    } else {
-                        96.0
-                    };
-                    matches.push(format!(
-                        "Inst='{}' velRange={}..{} presetAtt={:.1}dB instAtt={:.1}dB velAtt={:.1}dB totalAtt={:.1}dB",
-                        inst.get_name().trim(),
-                        i_vlo,
-                        i_vhi,
-                        p_att,
-                        i_att,
-                        vel_att,
-                        p_att + i_att + vel_att
-                    ));
-                }
-            }
-        }
-    }
+    let vel_att = if vel > 0 {
+        -40.0 * ((vel as f32) / 127.0).log10()
+    } else {
+        96.0
+    };
+    let matches: Vec<String> = sf2
+        .find_matching_zones(resolved_bank, program, key, vel)
+        .into_iter()
+        .map(|m| {
+            let inst_name = sf2.instrument_name(m.instrument).unwrap_or("?");
+            format!(
+                "Inst='{}' velRange={}..{} presetAtt={:.1}dB instAtt={:.1}dB velAtt={:.1}dB totalAtt={:.1}dB",
+                inst_name,
+                m.velocity_range.0,
+                m.velocity_range.1,
+                m.preset_attenuation_db,
+                m.instrument_attenuation_db,
+                vel_att,
+                m.initial_attenuation_db * 0.4 + vel_att
+            )
+        })
+        .collect();
 
     if matches.is_empty() {
         format!(
             "Preset '{}' (B{}:P{}) has NO matching zone for key={} vel={}",
-            preset.get_name().trim(),
-            bank,
-            patch,
-            key,
-            vel
+            preset_name, bank, patch, key, vel
         )
     } else {
         format!(
             "Preset '{}' (B{}:P{}) matched {} zone(s): {}",
-            preset.get_name().trim(),
+            preset_name,
             bank,
             patch,
             matches.len(),
@@ -499,21 +358,8 @@ pub(crate) fn resolve_midi_bank(ch: usize, bank_msb: u8, bank_lsb: u8) -> u16 {
 }
 
 pub(crate) fn lookup_preset_name(sf2: &SoundFont, bank: u16, patch: u8, ch: usize) -> String {
-    if let Some(p) = sf2
-        .get_presets()
-        .iter()
-        .find(|p| p.get_bank_number() == bank as i32 && p.get_patch_number() == patch as i32)
-    {
-        return p.get_name().trim().to_string();
-    }
-    if bank != 0 {
-        if let Some(p) = sf2
-            .get_presets()
-            .iter()
-            .find(|p| p.get_bank_number() == 0 && p.get_patch_number() == patch as i32)
-        {
-            return p.get_name().trim().to_string();
-        }
+    if let Some(name) = sf2.preset_name_with_fallback(bank, u16::from(patch)) {
+        return name.to_string();
     }
     if ch == 9 {
         "STANDARD".to_string()
@@ -633,9 +479,26 @@ pub(crate) enum AudioCmd {
 // ============================================================================
 // PER-CHANNEL SYNTH REBUILD HELPER
 // ============================================================================
+fn make_synth(sf: &Arc<SoundFont>, sample_rate_hz: f32) -> Synth {
+    let mut synth = Synth::new(Settings {
+        sample_rate: sample_rate_hz,
+        polyphony: 256,
+        channels: NUM_CHANNELS,
+        gain: SYNTH_GAIN,
+        bank_select: BankSelect::Gs,
+        interpolation: Interpolation::Point4,
+        reverb: true,
+        chorus: true,
+        limiter: false,
+        ..Settings::default()
+    });
+    synth.attach_soundfont(Arc::clone(sf));
+    synth
+}
+
 pub(crate) fn rebuild_channel_synth(
     ch: usize,
-    synths_arr: &mut [Option<Synthesizer>; NUM_CHANNELS],
+    synths_arr: &mut [Option<Synth>; NUM_CHANNELS],
     g_sf2: &Option<Arc<SoundFont>>,
     c_sf2s: &[Option<Arc<SoundFont>>; NUM_CHANNELS],
     locked_arr: &[Option<(u16, u8)>; NUM_CHANNELS],
@@ -647,33 +510,31 @@ pub(crate) fn rebuild_channel_synth(
 ) {
     let effective_sf2 = c_sf2s[ch].as_ref().or(g_sf2.as_ref());
     if let Some(sf2) = effective_sf2 {
-        let settings = SynthesizerSettings::new(sample_rate_hz as i32);
-        if let Ok(mut synth) = Synthesizer::new(sf2, &settings) {
-            synth.set_master_volume(HEADROOM_BOOST);
-            synth.process_midi_message(ch as i32, 0xB0, 7, 127);
-            synth.process_midi_message(ch as i32, 0xB0, 11, 127);
+        let mut synth = make_synth(sf2, sample_rate_hz);
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 7, 127);
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 11, 127);
 
-            let (bank, p) = if let Some((lb, lp)) = locked_arr[ch] {
-                (lb, lp)
-            } else {
-                (resolve_midi_bank(ch, b_msb[ch], b_lsb[ch]), prog[ch])
-            };
+        let (bank, p) = if let Some((lb, lp)) = locked_arr[ch] {
+            (lb, lp)
+        } else {
+            (resolve_midi_bank(ch, b_msb[ch], b_lsb[ch]), prog[ch])
+        };
 
-            let msb = if bank == 128 { 128 } else { (bank & 0x7F) as i32 };
-            let lsb = 0;
-            synth.process_midi_message(ch as i32, 0xB0, 0, msb);
-            synth.process_midi_message(ch as i32, 0xB0, 32, lsb);
-            synth.process_midi_message(ch as i32, 0xC0, p as i32, 0);
+        let _ = synth.set_drum_channel(ch as u8, bank == 128);
+        let msb: u8 = if bank == 128 { 128 } else { (bank & 0x7F) as u8 };
+        let lsb: u8 = 0;
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 0, msb);
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 32, lsb);
+        let _ = synth.process_midi_message(ch as u8, 0xC0, p, 0);
 
-            let name = lookup_preset_name(sf2, bank, p, ch);
-            if let Ok(mut names) = shared_audio.preset_names.lock() {
-                names[ch] = name;
-            }
-            if let Ok(mut bp) = shared_audio.channel_bank_patch.lock() {
-                bp[ch] = (bank, p);
-            }
-            synths_arr[ch] = Some(synth);
+        let name = lookup_preset_name(sf2, bank, p, ch);
+        if let Ok(mut names) = shared_audio.preset_names.lock() {
+            names[ch] = name;
         }
+        if let Ok(mut bp) = shared_audio.channel_bank_patch.lock() {
+            bp[ch] = (bank, p);
+        }
+        synths_arr[ch] = Some(synth);
     } else {
         synths_arr[ch] = None;
         if let Ok(mut names) = shared_audio.preset_names.lock() {
@@ -687,45 +548,19 @@ pub(crate) fn rebuild_channel_synth(
 }
 
 // ============================================================================
-// WINDOWS MIDI OUTPUT (WINMM) ENUMERATION & WORKER
+// CROSS-PLATFORM MIDI OUTPUT (MIDIR) ENUMERATION & WORKER
 // ============================================================================
-#[repr(C)]
-struct MidiOutCapsW {
-    w_mid: u16,
-    w_pid: u16,
-    v_driver_version: u32,
-    sz_pname: [u16; 32],
-    w_technology: u16,
-    w_voices: u16,
-    w_notes: u16,
-    w_channel_mask: u16,
-    dw_support: u32,
-}
-
 pub(crate) fn enumerate_midi_output_devices() -> Vec<String> {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn midiOutGetNumDevs() -> u32;
-        fn midiOutGetDevCapsW(uDeviceID: usize, pwoc: *mut MidiOutCapsW, cbwoc: u32) -> u32;
-    }
-
     let mut names = Vec::new();
-    let count = unsafe { midiOutGetNumDevs() };
-    let cb = std::mem::size_of::<MidiOutCapsW>() as u32;
-    for idx in 0..count {
-        let mut caps: MidiOutCapsW = unsafe { std::mem::zeroed() };
-        let res = unsafe { midiOutGetDevCapsW(idx as usize, &mut caps, cb) };
-        if res == 0 {
-            let end = caps
-                .sz_pname
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(caps.sz_pname.len());
-            let name = String::from_utf16_lossy(&caps.sz_pname[..end])
-                .trim()
-                .to_string();
-            if !name.is_empty() {
-                names.push(name);
+    let Ok(midi_out) = midir::MidiOutput::new("rSynth-MidiOut-Enum") else {
+        return names;
+    };
+    for port in midi_out.ports() {
+        if let Ok(name) = midi_out.port_name(&port) {
+            let trimmed = name.trim().to_string();
+            // Avoid listing rSynth's own virtual MIDI input port on Unix to prevent feedback loops.
+            if !trimmed.is_empty() && !crate::pipe::is_own_virtual_midi_port_name(&trimmed) {
+                names.push(trimmed);
             }
         }
     }
@@ -740,110 +575,82 @@ pub(crate) enum MidiOutCmd {
     Close,
 }
 
-pub(crate) struct WinMidiOut {
-    pub(crate) handle: *mut std::ffi::c_void,
+struct MidiOutDevice {
+    conn: Option<midir::MidiOutputConnection>,
 }
 
-unsafe impl Send for WinMidiOut {}
-
-impl WinMidiOut {
-    pub(crate) fn open_device(preferred_name: Option<&str>) -> Result<Self, String> {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn midiOutGetNumDevs() -> u32;
-            fn midiOutGetDevCapsW(uDeviceID: usize, pwoc: *mut MidiOutCapsW, cbwoc: u32) -> u32;
-            fn midiOutOpen(
-                lphmo: *mut *mut std::ffi::c_void,
-                uDeviceID: u32,
-                dwCallback: usize,
-                dwInstance: usize,
-                fdwOpen: u32,
-            ) -> u32;
-        }
-
-        let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+impl MidiOutDevice {
+    fn open_device(preferred_name: Option<&str>) -> Result<Self, String> {
+        let midi_out = midir::MidiOutput::new("rSynth-MidiOut")
+            .map_err(|e| format!("Failed to initialize MIDI output: {}", e))?;
+        let ports = midi_out.ports();
 
         if let Some(target_name) = preferred_name.filter(|s| !s.trim().is_empty()) {
-            let count = unsafe { midiOutGetNumDevs() };
-            let cb = std::mem::size_of::<MidiOutCapsW>() as u32;
-            let mut matched_idx: Option<u32> = None;
-            for idx in 0..count {
-                let mut caps: MidiOutCapsW = unsafe { std::mem::zeroed() };
-                if unsafe { midiOutGetDevCapsW(idx as usize, &mut caps, cb) } == 0 {
-                    let end = caps
-                        .sz_pname
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(caps.sz_pname.len());
-                    let name = String::from_utf16_lossy(&caps.sz_pname[..end])
-                        .trim()
-                        .to_string();
-                    if name == target_name {
-                        matched_idx = Some(idx);
-                        break;
-                    }
-                }
-            }
-            let Some(dev_idx) = matched_idx else {
+            let matched = ports.into_iter().find(|p| {
+                midi_out
+                    .port_name(p)
+                    .ok()
+                    .map(|n| n.trim() == target_name)
+                    .unwrap_or(false)
+            });
+            let Some(port) = matched else {
                 return Err(format!("MIDI output device '{}' not found.", target_name));
             };
-            let res = unsafe { midiOutOpen(&mut handle, dev_idx, 0, 0, 0) };
-            if res == 0 && !handle.is_null() {
-                return Ok(Self { handle });
-            }
-            return Err(format!(
-                "Failed to open MIDI output device '{}' (err {})",
-                target_name, res
-            ));
+            let conn = midi_out.connect(&port, "rSynth-Out").map_err(|e| {
+                format!(
+                    "Failed to open MIDI output device '{}': {}",
+                    target_name, e
+                )
+            })?;
+            return Ok(Self { conn: Some(conn) });
         }
 
-        let midi_mapper: u32 = u32::MAX;
-        let res = unsafe { midiOutOpen(&mut handle, midi_mapper, 0, 0, 0) };
-        if res == 0 && !handle.is_null() {
-            return Ok(Self { handle });
-        }
-        let res_fallback = unsafe { midiOutOpen(&mut handle, 0, 0, 0, 0) };
-        if res_fallback == 0 && !handle.is_null() {
-            return Ok(Self { handle });
-        }
-        Err(format!(
-            "Failed to open Windows default MIDI output device (err {} / {})",
-            res, res_fallback
-        ))
+        // Default: pick the first available MIDI output port that isn't rSynth's own virtual port.
+        let default_port = ports.into_iter().find(|p| {
+            midi_out
+                .port_name(p)
+                .ok()
+                .map(|n| !crate::pipe::is_own_virtual_midi_port_name(n.trim()))
+                .unwrap_or(true)
+        });
+        let Some(port) = default_port else {
+            return Err("No system MIDI output device found.".to_string());
+        };
+        let conn = midi_out
+            .connect(&port, "rSynth-Out")
+            .map_err(|e| format!("Failed to open default MIDI output device: {}", e))?;
+        Ok(Self { conn: Some(conn) })
     }
 
-    pub(crate) fn send_short(&self, status: u8, data1: u8, data2: u8) {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn midiOutShortMsg(hmo: *mut std::ffi::c_void, dwMsg: u32) -> u32;
-        }
-        let msg = (status as u32) | ((data1 as u32) << 8) | ((data2 as u32) << 16);
-        unsafe {
-            let _ = midiOutShortMsg(self.handle, msg);
-        }
+    fn send_short(&mut self, status: u8, data1: u8, data2: u8) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let hi = status & 0xF0;
+        let _ = if matches!(hi, 0xC0 | 0xD0) {
+            conn.send(&[status, data1])
+        } else {
+            conn.send(&[status, data1, data2])
+        };
     }
 
-    pub(crate) fn reset(&self) {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn midiOutReset(hmo: *mut std::ffi::c_void) -> u32;
-        }
-        unsafe {
-            let _ = midiOutReset(self.handle);
+    fn reset(&mut self) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        for ch in 0..16u8 {
+            let _ = conn.send(&[0xB0 | ch, 64, 0]); // Sustain off
+            let _ = conn.send(&[0xB0 | ch, 123, 0]); // All notes off
+            let _ = conn.send(&[0xB0 | ch, 121, 0]); // Reset all controllers
         }
     }
 }
 
-impl Drop for WinMidiOut {
+impl Drop for MidiOutDevice {
     fn drop(&mut self) {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn midiOutReset(hmo: *mut std::ffi::c_void) -> u32;
-            fn midiOutClose(hmo: *mut std::ffi::c_void) -> u32;
-        }
-        unsafe {
-            let _ = midiOutReset(self.handle);
-            let _ = midiOutClose(self.handle);
+        self.reset();
+        if let Some(conn) = self.conn.take() {
+            conn.close();
         }
     }
 }
@@ -851,7 +658,7 @@ impl Drop for WinMidiOut {
 pub(crate) fn spawn_midi_out_worker(shared: Arc<SharedMixerState>) -> Sender<MidiOutCmd> {
     let (tx, rx) = unbounded::<MidiOutCmd>();
     std::thread::spawn(move || {
-        let mut dev: Option<WinMidiOut> = None;
+        let mut dev: Option<MidiOutDevice> = None;
         let mut selected_device: Option<String> = None;
         while let Ok(cmd) = rx.recv() {
             match cmd {
@@ -860,7 +667,7 @@ pub(crate) fn spawn_midi_out_worker(shared: Arc<SharedMixerState>) -> Sender<Mid
                         selected_device = next_dev;
                         if dev.is_some() || shared.midi_out_enabled.load(Ordering::Relaxed) {
                             dev = None;
-                            match WinMidiOut::open_device(selected_device.as_deref()) {
+                            match MidiOutDevice::open_device(selected_device.as_deref()) {
                                 Ok(opened) => {
                                     dev = Some(opened);
                                     if let Ok(mut err) = shared.midi_out_error.lock() {
@@ -880,7 +687,7 @@ pub(crate) fn spawn_midi_out_worker(shared: Arc<SharedMixerState>) -> Sender<Mid
                 }
                 MidiOutCmd::Open => {
                     if dev.is_none() {
-                        match WinMidiOut::open_device(selected_device.as_deref()) {
+                        match MidiOutDevice::open_device(selected_device.as_deref()) {
                             Ok(opened) => {
                                 dev = Some(opened);
                                 if let Ok(mut err) = shared.midi_out_error.lock() {
@@ -897,7 +704,7 @@ pub(crate) fn spawn_midi_out_worker(shared: Arc<SharedMixerState>) -> Sender<Mid
                 }
                 MidiOutCmd::Short(status, d1, d2) => {
                     if dev.is_none() {
-                        match WinMidiOut::open_device(selected_device.as_deref()) {
+                        match MidiOutDevice::open_device(selected_device.as_deref()) {
                             Ok(opened) => {
                                 dev = Some(opened);
                                 if let Ok(mut err) = shared.midi_out_error.lock() {
@@ -911,12 +718,12 @@ pub(crate) fn spawn_midi_out_worker(shared: Arc<SharedMixerState>) -> Sender<Mid
                             }
                         }
                     }
-                    if let Some(d) = dev.as_ref() {
+                    if let Some(d) = dev.as_mut() {
                         d.send_short(status, d1, d2);
                     }
                 }
                 MidiOutCmd::Reset => {
-                    if let Some(d) = dev.as_ref() {
+                    if let Some(d) = dev.as_mut() {
                         d.reset();
                     }
                 }
@@ -1021,12 +828,11 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) global_sf2: Option<Arc<SoundFont>>,
     pub(crate) custom_sf2: [Option<Arc<SoundFont>>; NUM_CHANNELS],
     pub(crate) locked_preset: [Option<(u16, u8)>; NUM_CHANNELS],
-    pub(crate) synths: [Option<Synthesizer>; NUM_CHANNELS],
+    pub(crate) synths: [Option<Synth>; NUM_CHANNELS],
     pub(crate) audition_sf2: Option<Arc<SoundFont>>,
     pub(crate) audition_bank: u16,
     pub(crate) audition_patch: u8,
-    pub(crate) audition_vel_trim: f32,
-    pub(crate) audition_synth: Option<Synthesizer>,
+    pub(crate) audition_synth: Option<Synth>,
     pub(crate) bank_msb: [u8; NUM_CHANNELS],
     pub(crate) bank_lsb: [u8; NUM_CHANNELS],
     pub(crate) program: [u8; NUM_CHANNELS],
@@ -1034,7 +840,6 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) cc11_val: [u8; NUM_CHANNELS],
     pub(crate) cc7_gain_smooth: [f32; NUM_CHANNELS],
     pub(crate) cc11_gain_smooth: [f32; NUM_CHANNELS],
-    pub(crate) vel_trim_gain: [f32; NUM_CHANNELS],
     pub(crate) active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) rabit_active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) audition_notes: [bool; 128],
@@ -1079,21 +884,19 @@ impl AudioThreadDsp {
     pub(crate) fn rebuild_audition_synth(&mut self) {
         self.audition_notes.fill(false);
         if let Some(sf2) = self.audition_sf2.as_ref() {
-            let settings = SynthesizerSettings::new(self.sample_rate as i32);
-            if let Ok(mut synth) = Synthesizer::new(sf2, &settings) {
-                synth.set_master_volume(HEADROOM_BOOST);
-                synth.process_midi_message(0, 0xB0, 7, 127);
-                synth.process_midi_message(0, 0xB0, 11, 127);
-                let msb = if self.audition_bank == 128 {
-                    128
-                } else {
-                    (self.audition_bank & 0x7F) as i32
-                };
-                synth.process_midi_message(0, 0xB0, 0, msb);
-                synth.process_midi_message(0, 0xB0, 32, 0);
-                synth.process_midi_message(0, 0xC0, self.audition_patch as i32, 0);
-                self.audition_synth = Some(synth);
-            }
+            let mut synth = make_synth(sf2, self.sample_rate);
+            let _ = synth.process_midi_message(0, 0xB0, 7, 127);
+            let _ = synth.process_midi_message(0, 0xB0, 11, 127);
+            let _ = synth.set_drum_channel(0, self.audition_bank == 128);
+            let msb: u8 = if self.audition_bank == 128 {
+                128
+            } else {
+                (self.audition_bank & 0x7F) as u8
+            };
+            let _ = synth.process_midi_message(0, 0xB0, 0, msb);
+            let _ = synth.process_midi_message(0, 0xB0, 32, 0);
+            let _ = synth.process_midi_message(0, 0xC0, self.audition_patch, 0);
+            self.audition_synth = Some(synth);
         } else {
             self.audition_synth = None;
         }
@@ -1149,10 +952,11 @@ impl AudioThreadDsp {
             if self.locked_preset[ch].is_none() {
                 let bank = resolve_midi_bank(ch, self.bank_msb[ch], self.bank_lsb[ch]);
                 if let Some(synth) = self.synths[ch].as_mut() {
-                    let msb = if bank == 128 { 128 } else { (bank & 0x7F) as i32 };
-                    synth.process_midi_message(ch as i32, 0xB0, 0, msb);
-                    synth.process_midi_message(ch as i32, 0xB0, 32, 0);
-                    synth.process_midi_message(ch as i32, 0xC0, self.program[ch] as i32, 0);
+                    let _ = synth.set_drum_channel(ch as u8, bank == 128);
+                    let msb: u8 = if bank == 128 { 128 } else { (bank & 0x7F) as u8 };
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 0, msb);
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 32, 0);
+                    let _ = synth.process_midi_message(ch as u8, 0xC0, self.program[ch], 0);
                 }
                 if let Some(sf2) = self.custom_sf2[ch].as_ref().or(self.global_sf2.as_ref()) {
                     let name = lookup_preset_name(sf2, bank, self.program[ch], ch);
@@ -1296,7 +1100,11 @@ impl AudioThreadDsp {
             }
 
             if let Some(synth) = self.synths[ch].as_mut() {
-                synth.process_midi_message(ch as i32, 0xB0, mapped_cc as i32, val as i32);
+                let _ = synth.process_midi_message(ch as u8, 0xB0, mapped_cc, val);
+                if mapped_cc == 121 {
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 7, 127);
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 11, 127);
+                }
             }
         } else if status_hi == 0xC0 {
             let prog = data1 & 0x7F;
@@ -1310,7 +1118,7 @@ impl AudioThreadDsp {
                 return;
             }
             if let Some(synth) = self.synths[ch].as_mut() {
-                synth.process_midi_message(ch as i32, 0xC0, prog as i32, 0);
+                let _ = synth.process_midi_message(ch as u8, 0xC0, prog, 0);
             }
             let bank = resolve_midi_bank(ch, self.bank_msb[ch], self.bank_lsb[ch]);
             if let Some(sf2) = self.custom_sf2[ch].as_ref().or(self.global_sf2.as_ref()) {
@@ -1331,7 +1139,7 @@ impl AudioThreadDsp {
                 shared_audio.midi_key_shift.load(Ordering::Relaxed)
             };
             let shifted_key = (raw_key + key_shift).clamp(0, 127) as usize;
-            let mut synth_d2 = d2;
+            let synth_d2 = d2;
 
             if status_hi == 0x90 {
                 self.active_notes[ch][shifted_key] = d2 > 0;
@@ -1346,7 +1154,10 @@ impl AudioThreadDsp {
                     shared_audio.channels[ch].note_is_on[shifted_key]
                         .store(true, Ordering::Release);
 
-                    if !route_external_midi_out {
+                    if !route_external_midi_out
+                        && shared_audio.debug.is_enabled()
+                        && !from_file_sequencer
+                    {
                         let (bank, patch) = if let Some((lb, lp)) = self.locked_preset[ch] {
                             (lb, lp)
                         } else {
@@ -1358,37 +1169,23 @@ impl AudioThreadDsp {
                         if let Some(sf2) =
                             self.custom_sf2[ch].as_ref().or(self.global_sf2.as_ref())
                         {
-                            let (safe_v, trim_g) = compute_zone_safe_velocity(
+                            let zone_info = inspect_sf2_note_zones(
                                 sf2,
                                 bank,
                                 patch,
                                 shifted_key as u8,
                                 d2,
                             );
-                            synth_d2 = safe_v;
-                            self.vel_trim_gain[ch] = trim_g;
-
-                            if shared_audio.debug.is_enabled() && !from_file_sequencer {
-                                let zone_info = inspect_sf2_note_zones(
-                                    sf2,
-                                    bank,
-                                    patch,
-                                    shifted_key as u8,
-                                    d2,
-                                );
-                                shared_audio.debug.log(&format!(
-                                    "[NOTE ON] Ch{:02} key={} rawVel={} -> synthVel={} trim={:.4} cc7={} cc11={} | {}",
-                                    ch + 1,
-                                    shifted_key,
-                                    d2,
-                                    synth_d2,
-                                    trim_g,
-                                    self.cc7_val[ch],
-                                    self.cc11_val[ch],
-                                    zone_info
-                                ));
-                                self.debug_watch_ch = Some((ch, shifted_key as u8, d2, 8));
-                            }
+                            shared_audio.debug.log(&format!(
+                                "[NOTE ON] Ch{:02} key={} vel={} cc7={} cc11={} | {}",
+                                ch + 1,
+                                shifted_key,
+                                d2,
+                                self.cc7_val[ch],
+                                self.cc11_val[ch],
+                                zone_info
+                            ));
+                            self.debug_watch_ch = Some((ch, shifted_key as u8, d2, 8));
                         }
                     }
                 } else {
@@ -1435,12 +1232,7 @@ impl AudioThreadDsp {
                     ));
                 }
             } else if let Some(synth) = self.synths[ch].as_mut() {
-                synth.process_midi_message(
-                    ch as i32,
-                    status_hi as i32,
-                    out_d1 as i32,
-                    synth_d2 as i32,
-                );
+                let _ = synth.process_midi_message(ch as u8, status_hi, out_d1, synth_d2);
             }
         }
     }
@@ -1659,19 +1451,7 @@ impl AudioThreadDsp {
                 }
                 if let Some(synth) = self.audition_synth.as_mut() {
                     let raw_v = vel.clamp(0, 127) as u8;
-                    let (safe_v, trim) = if let Some(sf2) = &self.audition_sf2 {
-                        compute_zone_safe_velocity(
-                            sf2,
-                            self.audition_bank,
-                            self.audition_patch,
-                            key.clamp(0, 127) as u8,
-                            raw_v,
-                        )
-                    } else {
-                        (raw_v, 1.0)
-                    };
-                    self.audition_vel_trim = trim;
-                    synth.note_on(0, key, safe_v as i32);
+                    let _ = synth.note_on(0, key.clamp(0, 127) as u8, raw_v);
                     if (0..128).contains(&key) {
                         self.audition_notes[key as usize] = raw_v > 0;
                     }
@@ -1682,7 +1462,7 @@ impl AudioThreadDsp {
                     return;
                 }
                 if let Some(synth) = self.audition_synth.as_mut() {
-                    synth.note_off(0, key);
+                    let _ = synth.note_off(0, key.clamp(0, 127) as u8);
                     if (0..128).contains(&key) {
                         self.audition_notes[key as usize] = false;
                     }
@@ -1815,10 +1595,15 @@ impl AudioThreadDsp {
                 }
                 if let Some(src_path) = self.active_rec_path.take() {
                     if let Some(dst_path) = save_to {
-                        if fs::rename(&src_path, &dst_path).is_err() {
-                            let _ = fs::copy(&src_path, &dst_path);
-                            let _ = fs::remove_file(&src_path);
-                        }
+                        let src_move = src_path.clone();
+                        let dst_move = dst_path.clone();
+                        std::thread::spawn(move || {
+                            if fs::rename(&src_move, &dst_move).is_err() {
+                                if fs::copy(&src_move, &dst_move).is_ok() {
+                                    let _ = fs::remove_file(&src_move);
+                                }
+                            }
+                        });
                         if shared_audio
                             .save_midi_input_while_recording
                             .load(Ordering::Relaxed)
@@ -1850,7 +1635,6 @@ impl AudioThreadDsp {
             }
             AudioCmd::ResetMidiEngineState => {
                 self.silence_all_synths_and_leds(shared_audio);
-                self.vel_trim_gain = [1.0; NUM_CHANNELS];
                 for ch in 0..NUM_CHANNELS {
                     self.cc7_val[ch] = 100;
                     self.cc11_val[ch] = 127;
@@ -1889,7 +1673,7 @@ impl AudioThreadDsp {
                             ch_had_stuck = true;
                             any_stuck = true;
                             if let Some(synth) = self.synths[ch].as_mut() {
-                                synth.process_midi_message(ch as i32, 0x80, key as i32, 0);
+                                let _ = synth.process_midi_message(ch as u8, 0x80, key as u8, 0);
                             }
                             if shared_audio.channels[ch].note_is_on[key].load(Ordering::Relaxed) {
                                 shared_audio.channels[ch].note_off_ms[key]
@@ -1901,7 +1685,7 @@ impl AudioThreadDsp {
                     }
                     if ch_had_stuck {
                         if let Some(synth) = self.synths[ch].as_mut() {
-                            synth.process_midi_message(ch as i32, 0xB0, 64, 0);
+                            let _ = synth.process_midi_message(ch as u8, 0xB0, 64, 0);
                         }
                     }
                 }
@@ -2208,9 +1992,8 @@ impl AudioThreadDsp {
             self.ch_r[..frames].fill(0.0);
 
             if let Some(synth) = self.synths[ch].as_mut() {
-                synth.render(&mut self.ch_l[..frames], &mut self.ch_r[..frames]);
-                let ch_notes = self.active_notes[ch].iter().filter(|&&on| on).count() as u32;
-                total_voices = total_voices.saturating_add(ch_notes);
+                synth.render_planar(&mut self.ch_l[..frames], &mut self.ch_r[..frames]);
+                total_voices = total_voices.saturating_add(synth.active_voice_count() as u32);
             }
 
             if let Some((w_ch, w_key, w_vel, rem_blocks)) = self.debug_watch_ch {
@@ -2221,13 +2004,12 @@ impl AudioThreadDsp {
                     }
                     if raw_pk > 0.0 || rem_blocks == 1 {
                         shared_audio.debug.log(&format!(
-                            "  -> [RENDER] Ch{:02} key={} vel={} block={} rawSynthPeak={:.6e} postTrimPeak={:.6e}",
+                            "  -> [RENDER] Ch{:02} key={} vel={} block={} synthPeak={:.6e}",
                             ch + 1,
                             w_key,
                             w_vel,
                             9 - rem_blocks,
-                            raw_pk,
-                            (raw_pk / HEADROOM_BOOST) * self.vel_trim_gain[ch]
+                            raw_pk
                         ));
                         self.debug_watch_ch = None;
                     } else {
@@ -2238,14 +2020,13 @@ impl AudioThreadDsp {
 
             let target_cc7 = (self.cc7_val[ch] as f32 / 127.0).powi(2);
             let target_cc11 = (self.cc11_val[ch] as f32 / 127.0).powi(2);
-            let inv_boost = (1.0 / HEADROOM_BOOST) * self.vel_trim_gain[ch];
             let mut inst_peak_l = 0.0_f32;
             let mut inst_peak_r = 0.0_f32;
 
             for i in 0..frames {
                 self.cc7_gain_smooth[ch] += (target_cc7 - self.cc7_gain_smooth[ch]) * 0.008;
                 self.cc11_gain_smooth[ch] += (target_cc11 - self.cc11_gain_smooth[ch]) * 0.008;
-                let g = inv_boost * self.cc7_gain_smooth[ch] * self.cc11_gain_smooth[ch];
+                let g = self.cc7_gain_smooth[ch] * self.cc11_gain_smooth[ch];
                 self.ch_l[i] *= g;
                 self.ch_r[i] *= g;
                 inst_peak_l = inst_peak_l.max(self.ch_l[i].abs());
@@ -2328,13 +2109,11 @@ impl AudioThreadDsp {
         if let Some(synth) = self.audition_synth.as_mut() {
             self.aud_l[..frames].fill(0.0);
             self.aud_r[..frames].fill(0.0);
-            synth.render(&mut self.aud_l[..frames], &mut self.aud_r[..frames]);
-            let aud_notes = self.audition_notes.iter().filter(|&&on| on).count() as u32;
-            total_voices = total_voices.saturating_add(aud_notes);
-            let inv_boost = (1.0 / HEADROOM_BOOST) * self.audition_vel_trim;
+            synth.render_planar(&mut self.aud_l[..frames], &mut self.aud_r[..frames]);
+            total_voices = total_voices.saturating_add(synth.active_voice_count() as u32);
             for i in 0..frames {
-                self.mix_l[i] += self.aud_l[i] * inv_boost;
-                self.mix_r[i] += self.aud_r[i] * inv_boost;
+                self.mix_l[i] += self.aud_l[i];
+                self.mix_r[i] += self.aud_r[i];
             }
         }
 

@@ -419,14 +419,24 @@ fn parse_metadata(
     let ver = hdr.version_number;
     let mut r = Cursor::new(buf, "metadata");
 
+    const MAX_TBT_SPACES: usize = 500_000;
+
     let space_counts: Vec<usize> = if ver >= 0x70 {
         let raw = r.read_bytes(4 * n)?;
-        (0..n)
-            .map(|i| {
+        let mut counts = Vec::with_capacity(n);
+        for i in 0..n {
+            let sc =
                 u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]])
-                    as usize
-            })
-            .collect()
+                    as usize;
+            if sc > MAX_TBT_SPACES {
+                return Err(format!(
+                    ".tbt track {} space_count {} exceeds safety limit ({})",
+                    i, sc, MAX_TBT_SPACES
+                ));
+            }
+            counts.push(sc);
+        }
+        counts
     } else if ver == 0x6f {
         vec![hdr.space_count_hdr as usize; n]
     } else {
@@ -488,7 +498,7 @@ fn parse_metadata(
         let cg = clean_guitar_blk[i];
         tracks.push(TrackMeta {
             space_count: space_counts[i],
-            string_count: string_count_blk[i],
+            string_count: string_count_blk[i].clamp(1, 8),
             dont_let_ring: (cg & 0b1000_0000) != 0,
             clean_program: cg & 0b0111_1111,
             _muted_program: muted_guitar_blk[i] & 0b0111_1111,
@@ -561,13 +571,22 @@ fn parse_body(buf: &[u8], hdr: &TbtHeader, tracks: &[TrackMeta]) -> Result<Parse
     let bar_lines_space_count: usize;
 
     if ver >= 0x70 {
+        const MAX_TBT_SPACES: usize = 500_000;
         let bar_line_count = hdr.bar_count_hdr as usize;
         let bar_bytes = r.read_bytes(bar_line_count.saturating_mul(6))?;
         let mut spaces = 0usize;
         for rec in bar_bytes.chunks_exact(6) {
             let inc = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
             bar_lines_ge70.insert(spaces, (rec[4], rec[5]));
-            spaces += inc;
+            spaces = spaces
+                .checked_add(inc)
+                .filter(|&s| s <= MAX_TBT_SPACES)
+                .ok_or_else(|| {
+                    format!(
+                        ".tbt bar_lines_space_count exceeds safety limit ({})",
+                        MAX_TBT_SPACES
+                    )
+                })?;
         }
         bar_lines_space_count = spaces;
     } else {
@@ -683,6 +702,13 @@ fn read_delta_list_expanded(
         }
     }
 
+    const MAX_DELTA_UNITS: usize = 10_000_000;
+    if target_units > MAX_DELTA_UNITS {
+        return Err(format!(
+            ".tbt DeltaList target_units {} exceeds safety limit ({})",
+            target_units, MAX_DELTA_UNITS
+        ));
+    }
     let mut out = vec![default_val; target_units];
     let mut unit: usize = 0;
     let mut i: usize = 0;
@@ -776,11 +802,19 @@ impl<'a> Cursor<'a> {
 }
 
 fn inflate_zlib(slice: &[u8], section_name: &str) -> Result<Vec<u8>, String> {
-    let mut decoder = ZlibDecoder::new(slice);
+    const MAX_TBT_INFLATE_BYTES: usize = 64 * 1024 * 1024;
+    let decoder = ZlibDecoder::new(slice);
     let mut out = Vec::new();
     decoder
+        .take((MAX_TBT_INFLATE_BYTES + 1) as u64)
         .read_to_end(&mut out)
         .map_err(|e| format!("Failed to decompress .tbt {} zlib stream: {}", section_name, e))?;
+    if out.len() > MAX_TBT_INFLATE_BYTES {
+        return Err(format!(
+            ".tbt {} decompressed size exceeds {} bytes safety limit",
+            section_name, MAX_TBT_INFLATE_BYTES
+        ));
+    }
     Ok(out)
 }
 
