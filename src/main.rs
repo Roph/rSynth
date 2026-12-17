@@ -1735,12 +1735,35 @@ impl eframe::App for RophSynthApp {
 // ============================================================================
 // ENTRY POINT
 // ============================================================================
+fn is_remote_desktop_session() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows_sys::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION,
+        ) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn main() {
     install_panic_hook();
 
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let force_wgpu = raw_args
+        .iter()
+        .any(|a| a == "--wgpu" || a == "--wgpu-fallback");
+    let force_glow = raw_args.iter().any(|a| a == "--glow");
+    let fallback_attempted = raw_args.iter().any(|a| a == "--wgpu-fallback");
+    let in_remote_session = is_remote_desktop_session();
+
+    let use_wgpu = force_wgpu || (!force_glow && in_remote_session);
+
     let icon = build_app_icon();
     let app_title = format!("rSynth {}", APP_VERSION);
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&app_title)
             .with_inner_size([972.0, 655.0])
@@ -1749,19 +1772,55 @@ fn main() {
         ..Default::default()
     };
 
+    if use_wgpu {
+        let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+        wgpu_options.supported_backends = if in_remote_session {
+            eframe::egui_wgpu::wgpu::Backends::DX12
+        } else {
+            eframe::egui_wgpu::wgpu::Backends::DX12
+                | eframe::egui_wgpu::wgpu::Backends::VULKAN
+        };
+        native_options.renderer = eframe::Renderer::Wgpu;
+        native_options.wgpu_options = wgpu_options;
+    } else {
+        native_options.renderer = eframe::Renderer::Glow;
+    }
+
     let run_res = eframe::run_native(
         &app_title,
         native_options,
-        Box::new(|_cc| match RophSynthApp::new() {
-            Ok(app) => Ok(Box::new(app)),
-            Err(err_msg) => {
-                show_windows_error_dialog("rSynth Startup Error", &err_msg);
-                std::process::exit(1);
+        Box::new(|cc| {
+            // Lock UI to dark theme regardless of Windows Light/Dark mode setting
+            cc.egui_ctx.options_mut(|o| {
+                o.theme_preference = egui::ThemePreference::Dark;
+            });
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+            match RophSynthApp::new() {
+                Ok(app) => Ok(Box::new(app)),
+                Err(err_msg) => {
+                    show_windows_error_dialog("rSynth Startup Error", &err_msg);
+                    std::process::exit(1);
+                }
             }
         }),
     );
 
     if let Err(e) = run_res {
+        if !use_wgpu && !force_glow && !fallback_attempted {
+            if let Ok(exe_path) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe_path);
+                cmd.arg("--wgpu-fallback");
+                for arg in &raw_args {
+                    cmd.arg(arg);
+                }
+                if cmd.spawn().is_ok() {
+                    return;
+                }
+            }
+        }
+
         show_windows_error_dialog(
             "rSynth Window Error",
             &format!("Failed to start graphics window: {}", e),
