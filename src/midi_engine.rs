@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use rsynth_sf::{BankSelect, Interpolation, Settings, SoundFont, Synth};
@@ -346,10 +346,87 @@ pub(crate) fn inspect_sf2_note_zones(
     }
 }
 
+
+/// Number of interleaved samples buffered on the audio thread before a block is
+/// handed to the recording writer thread.
+const REC_BLOCK_SAMPLES: usize = 16_384;
+
+/// Streams recorded audio to disk on a dedicated thread so the real-time audio
+/// callback never performs file I/O.
+pub(crate) struct WavRecorder {
+    tx: Sender<Vec<i32>>,
+    free_rx: Receiver<Vec<i32>>,
+    buf: Vec<i32>,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl WavRecorder {
+    pub(crate) fn start(path: &Path, spec: WavSpec) -> Option<Self> {
+        let mut writer = WavWriter::create(path, spec).ok()?;
+        let (tx, rx) = unbounded::<Vec<i32>>();
+        let (free_tx, free_rx) = unbounded::<Vec<i32>>();
+        for _ in 0..4 {
+            let _ = free_tx.send(Vec::with_capacity(REC_BLOCK_SAMPLES));
+        }
+        let join = std::thread::spawn(move || {
+            for mut block in rx {
+                for &v in &block {
+                    let _ = writer.write_sample(v);
+                }
+                block.clear();
+                let _ = free_tx.send(block);
+            }
+            let _ = writer.finalize();
+        });
+        Some(Self {
+            tx,
+            free_rx,
+            buf: Vec::with_capacity(REC_BLOCK_SAMPLES),
+            join,
+        })
+    }
+
+    /// Push one stereo frame. Never blocks; only allocates if every pooled
+    /// block is still in flight on the writer thread.
+    #[inline]
+    pub(crate) fn push_frame(&mut self, l: i32, r: i32) {
+        self.buf.push(l);
+        self.buf.push(r);
+        if self.buf.len() >= REC_BLOCK_SAMPLES {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let next = self
+            .free_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(REC_BLOCK_SAMPLES));
+        let full = std::mem::replace(&mut self.buf, next);
+        let _ = self.tx.send(full);
+    }
+
+    /// Flush the tail and return a handle that finishes the WAV file when
+    /// joined. Call `join` off the audio thread.
+    pub(crate) fn finish(mut self) -> std::thread::JoinHandle<()> {
+        self.flush();
+        let Self { tx, join, .. } = self;
+        drop(tx);
+        join
+    }
+}
+
 #[inline]
 pub(crate) fn resolve_midi_bank(ch: usize, bank_msb: u8, bank_lsb: u8) -> u16 {
-    if ch == 9 {
+    if ch == 9 || bank_msb == 120 {
+        // Channel 10 (and GM2 MSB 120) always selects the percussion bank.
         128
+    } else if bank_msb == 121 {
+        // GM2 melodic: MSB 121, variation in LSB.
+        bank_lsb as u16
     } else if bank_msb > 0 {
         bank_msb as u16
     } else {
@@ -528,16 +605,16 @@ pub(crate) fn rebuild_channel_synth(
         let _ = synth.process_midi_message(ch as u8, 0xC0, p, 0);
 
         let name = lookup_preset_name(sf2, bank, p, ch);
-        if let Ok(mut names) = shared_audio.preset_names.lock() {
+        if let Ok(mut names) = shared_audio.preset_names.try_lock() {
             names[ch] = name;
         }
-        if let Ok(mut bp) = shared_audio.channel_bank_patch.lock() {
+        if let Ok(mut bp) = shared_audio.channel_bank_patch.try_lock() {
             bp[ch] = (bank, p);
         }
         synths_arr[ch] = Some(synth);
     } else {
         synths_arr[ch] = None;
-        if let Ok(mut names) = shared_audio.preset_names.lock() {
+        if let Ok(mut names) = shared_audio.preset_names.try_lock() {
             names[ch] = if ch == 9 {
                 "STANDARD".to_string()
             } else {
@@ -848,7 +925,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) eqs: [StereoGraphicEq12; NUM_CHANNELS],
     pub(crate) channel_vsts: [Vec<TrackVstSlot>; NUM_CHANNELS],
     pub(crate) master_vsts: Vec<TrackVstSlot>,
-    pub(crate) wav_writer: Option<WavWriter<std::io::BufWriter<File>>>,
+    pub(crate) wav_writer: Option<WavRecorder>,
     pub(crate) active_rec_path: Option<PathBuf>,
     pub(crate) rec_saw_local_midi: bool,
     pub(crate) rec_sample_cursor: u64,
@@ -1579,7 +1656,7 @@ impl AudioThreadDsp {
                     bits_per_sample: 24,
                     sample_format: SampleFormat::Int,
                 };
-                if let Ok(writer) = WavWriter::create(&path, spec) {
+                if let Some(writer) = WavRecorder::start(&path, spec) {
                     self.wav_writer = Some(writer);
                     self.active_rec_path = Some(path);
                     self.rec_saw_local_midi = self.midi_playing || self.midi_paused;
@@ -1590,14 +1667,15 @@ impl AudioThreadDsp {
                 }
             }
             AudioCmd::StopRecording { save_to } => {
-                if let Some(writer) = self.wav_writer.take() {
-                    let _ = writer.finalize();
-                }
+                let rec_join = self.wav_writer.take().map(WavRecorder::finish);
                 if let Some(src_path) = self.active_rec_path.take() {
                     if let Some(dst_path) = save_to {
                         let src_move = src_path.clone();
                         let dst_move = dst_path.clone();
                         std::thread::spawn(move || {
+                            if let Some(j) = rec_join {
+                                let _ = j.join();
+                            }
                             if fs::rename(&src_move, &dst_move).is_err() {
                                 if fs::copy(&src_move, &dst_move).is_ok() {
                                     let _ = fs::remove_file(&src_move);
@@ -1622,8 +1700,17 @@ impl AudioThreadDsp {
                             });
                         }
                     } else {
-                        let _ = fs::remove_file(&src_path);
+                        std::thread::spawn(move || {
+                            if let Some(j) = rec_join {
+                                let _ = j.join();
+                            }
+                            let _ = fs::remove_file(&src_path);
+                        });
                     }
+                } else if let Some(j) = rec_join {
+                    std::thread::spawn(move || {
+                        let _ = j.join();
+                    });
                 }
                 self.rec_saw_local_midi = false;
                 self.rec_sample_cursor = 0;
@@ -2174,8 +2261,7 @@ impl AudioThreadDsp {
             if let Some(writer) = self.wav_writer.as_mut() {
                 let il = (sl.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
                 let ir = (sr.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
-                let _ = writer.write_sample(il);
-                let _ = writer.write_sample(ir);
+                writer.push_frame(il, ir);
             }
 
             let base = i * channels_out;
@@ -2213,5 +2299,44 @@ impl AudioThreadDsp {
             *dst = T::from_sample(src.clamp(-1.0, 1.0));
         }
         self.out_scratch = scratch;
+    }
+}
+
+#[cfg(test)]
+mod bank_tests {
+    use super::resolve_midi_bank;
+
+    #[test]
+    fn bank_resolution_handles_gm2_and_drums() {
+        assert_eq!(resolve_midi_bank(9, 5, 0), 128);
+        assert_eq!(resolve_midi_bank(0, 120, 0), 128);
+        assert_eq!(resolve_midi_bank(0, 121, 3), 3);
+        assert_eq!(resolve_midi_bank(0, 8, 2), 8);
+        assert_eq!(resolve_midi_bank(0, 0, 2), 2);
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::*;
+
+    #[test]
+    fn wav_recorder_writes_all_frames_off_thread() {
+        let path = std::env::temp_dir().join(format!("rsynth_rec_{}.wav", std::process::id()));
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 24,
+            sample_format: SampleFormat::Int,
+        };
+        let mut rec = WavRecorder::start(&path, spec).unwrap();
+        let frames = 20_000;
+        for i in 0..frames {
+            rec.push_frame(i, -i);
+        }
+        rec.finish().join().unwrap();
+        let reader = hound::WavReader::open(&path).unwrap();
+        assert_eq!(reader.duration(), frames as u32);
+        let _ = std::fs::remove_file(&path);
     }
 }
