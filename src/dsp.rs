@@ -76,8 +76,10 @@ impl CombFilter {
     #[inline]
     pub(crate) fn process(&mut self, input: f32, feedback: f32, damp1: f32, damp2: f32) -> f32 {
         let output = self.buffer[self.idx];
-        self.filter_store = output * damp2 + self.filter_store * damp1;
-        self.buffer[self.idx] = input + self.filter_store * feedback;
+        let filtered = output * damp2 + self.filter_store * damp1;
+        self.filter_store = if filtered.abs() < 1.0e-20 { 0.0 } else { filtered };
+        let next = input + self.filter_store * feedback;
+        self.buffer[self.idx] = if next.abs() < 1.0e-20 { 0.0 } else { next };
         self.idx += 1;
         if self.idx >= self.buffer.len() {
             self.idx = 0;
@@ -149,6 +151,10 @@ pub(crate) struct StereoReverb {
     pub(crate) cath_combs_r: [CombFilter; 4],
     pub(crate) cath_ap_l: [AllpassFilter; 3],
     pub(crate) cath_ap_r: [AllpassFilter; 3],
+
+    pub(crate) sample_rate: f32,
+    pub(crate) is_silent: bool,
+    pub(crate) silent_frames: u32,
 }
 
 impl StereoReverb {
@@ -221,6 +227,9 @@ impl StereoReverb {
                 AllpassFilter::new(s(613)),
                 AllpassFilter::new(s(439)),
             ],
+            sample_rate,
+            is_silent: true,
+            silent_frames: 0,
         }
     }
 
@@ -247,6 +256,19 @@ impl StereoReverb {
                 }
             }
             return;
+        }
+
+        let mut in_peak = 0.0_f32;
+        for i in 0..left.len() {
+            in_peak = in_peak.max(left[i].abs()).max(right[i].abs());
+        }
+        if in_peak <= 1.0e-7 {
+            if self.is_silent {
+                return;
+            }
+        } else {
+            self.is_silent = false;
+            self.silent_frames = 0;
         }
 
         let size_norm = room_size.clamp(0.0, 1.0);
@@ -351,6 +373,21 @@ impl StereoReverb {
                     left[i] = in_l * dry_gain + out_l * wet1 + out_r * wet2;
                     right[i] = in_r * dry_gain + out_r * wet1 + out_l * wet2;
                 }
+            }
+        }
+
+        if in_peak <= 1.0e-7 {
+            let mut out_peak = 0.0_f32;
+            for i in 0..left.len() {
+                out_peak = out_peak.max(left[i].abs()).max(right[i].abs());
+            }
+            if out_peak <= 1.0e-6 {
+                self.silent_frames = self.silent_frames.saturating_add(left.len() as u32);
+                if self.silent_frames >= (self.sample_rate * 0.25) as u32 {
+                    self.is_silent = true;
+                }
+            } else {
+                self.silent_frames = 0;
             }
         }
     }

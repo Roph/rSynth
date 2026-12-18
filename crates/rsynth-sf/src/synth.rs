@@ -176,6 +176,8 @@ pub struct Synth {
     /// Interleaved staging buffer for [`Synth::render_planar`]. Grows to the
     /// largest block ever rendered; steady-state rendering does not allocate.
     planar_scratch: Vec<f32>,
+    fx_tail_silent: bool,
+    fx_silent_frames: u32,
 }
 
 /// One candidate voice start collected from preset and instrument zones.
@@ -229,7 +231,15 @@ impl Synth {
             // Pre-sized to MAX_BLOCK_FRAMES; larger render requests chunk
             // through this buffer so real-time rendering never allocates.
             planar_scratch: vec![0.0; MAX_BLOCK_FRAMES * 2],
+            fx_tail_silent: true,
+            fx_silent_frames: 0,
         }
+    }
+
+    pub fn is_idle_silent(&self) -> bool {
+        self.fx_tail_silent
+            && self.events.is_empty()
+            && !self.voices.iter().any(Voice::is_active)
     }
 
     pub fn sample_rate(&self) -> f32 {
@@ -839,6 +849,11 @@ impl Synth {
     }
 
     fn render_chunk(&mut self, interleaved: &mut [f32], frames: usize) {
+        if self.is_idle_silent() {
+            interleaved[..frames * 2].fill(0.0);
+            self.sample_clock += frames as u64;
+            return;
+        }
         interleaved[..frames * 2].fill(0.0);
         if self.reverb_on {
             self.send_r[..frames].fill(0.0);
@@ -847,11 +862,13 @@ impl Synth {
             self.send_c[..frames].fill(0.0);
         }
         let mut cursor = 0;
+        let mut had_active_voices = self.voices.iter().any(Voice::is_active);
         while cursor < frames {
             let now = self.sample_clock + cursor as u64;
             while self.events.first().is_some_and(|event| event.at <= now) {
                 let event = self.events.remove(0);
                 let _ = self.handle_midi(&event.message);
+                had_active_voices = true;
             }
             let remaining = (frames - cursor) as u64;
             let next_at = self
@@ -868,6 +885,10 @@ impl Synth {
             cursor += run;
         }
         self.sample_clock += frames as u64;
+        if had_active_voices || self.voices.iter().any(Voice::is_active) {
+            self.fx_tail_silent = false;
+            self.fx_silent_frames = 0;
+        }
         if self.reverb_on {
             let send = std::mem::take(&mut self.send_r);
             self.reverb
@@ -883,6 +904,22 @@ impl Synth {
         if self.limiter_on {
             self.limiter.process(&mut interleaved[..frames * 2]);
         }
+        if !had_active_voices && !self.voices.iter().any(Voice::is_active) && self.events.is_empty()
+        {
+            let mut peak = 0.0_f32;
+            for &s in &interleaved[..frames * 2] {
+                peak = peak.max(s.abs());
+            }
+            if peak < 1.0e-6 {
+                self.fx_silent_frames = self.fx_silent_frames.saturating_add(frames as u32);
+                let silence_threshold = (self.sample_rate * 0.25) as u32;
+                if self.fx_silent_frames >= silence_threshold {
+                    self.fx_tail_silent = true;
+                }
+            } else {
+                self.fx_silent_frames = 0;
+            }
+        }
     }
 
     /// Render planar, non-interleaved stereo: `left[i]` is the left sample of
@@ -896,6 +933,12 @@ impl Synth {
     pub fn render_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
         let total_frames = left.len().min(right.len());
         if total_frames == 0 {
+            return;
+        }
+        if self.is_idle_silent() {
+            left[..total_frames].fill(0.0);
+            right[..total_frames].fill(0.0);
+            self.sample_clock += total_frames as u64;
             return;
         }
         let mut scratch = std::mem::take(&mut self.planar_scratch);
