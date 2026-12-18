@@ -4,18 +4,28 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build-test:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - name: Linux (x86_64)
+            os: ubuntu-latest
+            artifact: rSynth-linux-x86_64
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            artifact: rSynth-macos-arm64
+          - name: Windows (x86_64)
+            os: windows-latest
+            artifact: rSynth-windows-x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -29,8 +39,57 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Setup Steinberg ASIO SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdkZip = Join-Path $env:RUNNER_TEMP "asiosdk.zip"
+          $sdkExtract = Join-Path $env:RUNNER_TEMP "asiosdk_extract"
+          Invoke-WebRequest -Uri "https://www.steinberg.net/asiosdk" -OutFile $sdkZip
+          Expand-Archive -Path $sdkZip -DestinationPath $sdkExtract -Force
+          $header = Get-ChildItem -Path $sdkExtract -Recurse -Filter "asiodrivers.h" | Select-Object -First 1
+          if (-not $header) {
+            throw "Could not locate asiodrivers.h inside extracted ASIO SDK"
+          }
+          $sdkRoot = Split-Path (Split-Path $header.FullName -Parent) -Parent
+          "CPAL_ASIO_DIR=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $inc = "$sdkRoot\host;$sdkRoot\common;$sdkRoot\host\pc"
+          if ($env:INCLUDE) { $inc = "$inc;$env:INCLUDE" }
+          "INCLUDE=$inc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not $env:LIBCLANG_PATH -and (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - name: Build
         run: cargo build --workspace --all-targets --locked
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Build Release Binary
+        run: cargo build --release --bin rSynth --locked
+
+      - name: Package Binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp target/release/rSynth dist/rSynth
+          chmod +x dist/rSynth
+          cp README.md LICENSE.md dist/
+
+      - name: Package Binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/rSynth.exe dist/rSynth.exe
+          Copy-Item README.md, LICENSE.md dist/
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+

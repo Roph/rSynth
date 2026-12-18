@@ -3,6 +3,7 @@
 
 # Only allow these files and folders
 !.gitignore
+!.cargo/
 !.github/
 !Cargo.toml
 !Cargo.lock
