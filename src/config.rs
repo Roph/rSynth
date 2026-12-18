@@ -806,19 +806,23 @@ impl ChannelAtomics {
     }
 
     pub(crate) fn update_peaks(&self, inst_l: f32, inst_r: f32, out_l: f32, out_r: f32) {
+        let decay = |cur: f32, prev: f32| -> f32 {
+            let v = cur.max(prev * 0.88);
+            if v < 1.0e-6 { 0.0 } else { v }
+        };
         let prev_il = bits_to_f32(self.peak_inst_l.load(Ordering::Relaxed));
         let prev_ir = bits_to_f32(self.peak_inst_r.load(Ordering::Relaxed));
         self.peak_inst_l
-            .store(f32_to_bits(inst_l.max(prev_il * 0.88)), Ordering::Relaxed);
+            .store(f32_to_bits(decay(inst_l, prev_il)), Ordering::Relaxed);
         self.peak_inst_r
-            .store(f32_to_bits(inst_r.max(prev_ir * 0.88)), Ordering::Relaxed);
+            .store(f32_to_bits(decay(inst_r, prev_ir)), Ordering::Relaxed);
 
         let prev_ol = bits_to_f32(self.peak_out_l.load(Ordering::Relaxed));
         let prev_or = bits_to_f32(self.peak_out_r.load(Ordering::Relaxed));
         self.peak_out_l
-            .store(f32_to_bits(out_l.max(prev_ol * 0.88)), Ordering::Relaxed);
+            .store(f32_to_bits(decay(out_l, prev_ol)), Ordering::Relaxed);
         self.peak_out_r
-            .store(f32_to_bits(out_r.max(prev_or * 0.88)), Ordering::Relaxed);
+            .store(f32_to_bits(decay(out_r, prev_or)), Ordering::Relaxed);
 
         if out_l > 1.0 {
             self.clip_l.store(true, Ordering::Relaxed);

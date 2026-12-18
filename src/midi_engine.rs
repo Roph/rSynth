@@ -2067,6 +2067,26 @@ impl AudioThreadDsp {
 
         for ch in 0..NUM_CHANNELS {
             let c_atom = &shared_audio.channels[ch];
+            let synth_idle = self.synths[ch]
+                .as_ref()
+                .map(|s| s.is_idle_silent())
+                .unwrap_or(true);
+            let debug_watching = self
+                .debug_watch_ch
+                .is_some_and(|(w_ch, _, _, rem)| w_ch == ch && rem > 0);
+            if synth_idle
+                && self.reverbs[ch].is_silent
+                && self.channel_vsts[ch].is_empty()
+                && !debug_watching
+            {
+                let target_cc7 = (self.cc7_val[ch] as f32 / 127.0).powi(2);
+                let target_cc11 = (self.cc11_val[ch] as f32 / 127.0).powi(2);
+                self.cc7_gain_smooth[ch] = target_cc7;
+                self.cc11_gain_smooth[ch] = target_cc11;
+                c_atom.update_peaks(0.0, 0.0, 0.0, 0.0);
+                continue;
+            }
+
             let is_muted = c_atom.mute.load(Ordering::Relaxed)
                 || (any_solo && !c_atom.solo.load(Ordering::Relaxed));
             let emphasis_scale = if any_emphasis && !c_atom.emphasis.load(Ordering::Relaxed) {
@@ -2194,13 +2214,15 @@ impl AudioThreadDsp {
         }
 
         if let Some(synth) = self.audition_synth.as_mut() {
-            self.aud_l[..frames].fill(0.0);
-            self.aud_r[..frames].fill(0.0);
-            synth.render_planar(&mut self.aud_l[..frames], &mut self.aud_r[..frames]);
-            total_voices = total_voices.saturating_add(synth.active_voice_count() as u32);
-            for i in 0..frames {
-                self.mix_l[i] += self.aud_l[i];
-                self.mix_r[i] += self.aud_r[i];
+            if !synth.is_idle_silent() {
+                self.aud_l[..frames].fill(0.0);
+                self.aud_r[..frames].fill(0.0);
+                synth.render_planar(&mut self.aud_l[..frames], &mut self.aud_r[..frames]);
+                total_voices = total_voices.saturating_add(synth.active_voice_count() as u32);
+                for i in 0..frames {
+                    self.mix_l[i] += self.aud_l[i];
+                    self.mix_r[i] += self.aud_r[i];
+                }
             }
         }
 
