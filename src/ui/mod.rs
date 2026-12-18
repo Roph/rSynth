@@ -944,7 +944,7 @@ impl RophSynthApp {
                                 .color(Color32::WHITE),
                         ))
                         .on_hover_text(
-                            "Left-click: Browse for SoundFont (.sf2)\nRight-click: Load built-in GeneralUser GS",
+                            "Left-click: Browse for SoundFont (.sf2 / .sf3)\nRight-click: Load built-in GeneralUser GS",
                         );
                     if load_sf2_resp.clicked() {
                         self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);

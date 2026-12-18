@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::*;
 use crate::midi_engine::{AudioCmd, RepeatMode};
-use crate::vst::{TrackVstSlot, VstCapturedState};
+use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState};
 use crate::RophSynthApp;
 
 pub(crate) fn default_reverb_feedback() -> f32 {
@@ -272,7 +272,7 @@ impl RophSynthApp {
             session: self.capture_session_data(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(AppConfig::autosave_path(), json);
+            let _ = write_atomic(&AppConfig::autosave_path(), json.as_bytes());
         }
     }
 
@@ -283,7 +283,7 @@ impl RophSynthApp {
                 if let Ok(mut auto_data) = serde_json::from_str::<AutosaveFileData>(&txt) {
                     auto_data.dirty = false;
                     if let Ok(json) = serde_json::to_string_pretty(&auto_data) {
-                        let _ = fs::write(p, json);
+                        let _ = write_atomic(&p, json.as_bytes());
                     }
                 }
             }
@@ -293,7 +293,7 @@ impl RophSynthApp {
     pub(crate) fn save_session_to_path(&mut self, path: PathBuf) -> bool {
         let data = self.capture_session_data();
         if let Ok(json) = serde_json::to_string_pretty(&data) {
-            if fs::write(&path, &json).is_ok() {
+            if write_atomic(&path, json.as_bytes()).is_ok() {
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -344,7 +344,7 @@ impl RophSynthApp {
         self.unload_all_master_vsts();
         for v in &data.master_vst_slots {
             let p = PathBuf::from(&v.dll_path);
-            if p.exists() {
+            if p.exists() && verify_static_vst2_dll(&p).is_ok() {
                 let id = self.next_vst_id;
                 self.next_vst_id += 1;
                 let byp = Arc::new(AtomicBool::new(v.bypassed));
@@ -433,7 +433,7 @@ impl RophSynthApp {
             self.unload_all_channel_vsts(ch);
             for v in &ch_data.vst_slots {
                 let p = PathBuf::from(&v.dll_path);
-                if p.exists() {
+                if p.exists() && verify_static_vst2_dll(&p).is_ok() {
                     let id = self.next_vst_id;
                     self.next_vst_id += 1;
                     let byp = Arc::new(AtomicBool::new(v.bypassed));
@@ -549,5 +549,44 @@ impl RophSynthApp {
         } else {
             false
         }
+    }
+}
+
+/// Write `bytes` to a sibling temp file and rename it over `path`, so a crash
+/// mid-write can never leave a truncated file behind.
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::write_atomic;
+
+    #[test]
+    fn write_atomic_replaces_file_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("rsynth_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.json");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        assert!(!dir.join("s.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

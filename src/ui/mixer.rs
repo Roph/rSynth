@@ -155,9 +155,7 @@ impl RophSynthApp {
                                                 if let Some(dir) = &self.config.last_rec_dir {
                                                     let trimmed = dir.trim();
                                                     if !trimmed.is_empty() {
-                                                        let _ = std::process::Command::new("explorer")
-                                                            .arg(trimmed)
-                                                            .spawn();
+                                                        open_directory_in_file_manager(trimmed);
                                                     }
                                                 }
                                             }

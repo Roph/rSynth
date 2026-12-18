@@ -160,7 +160,7 @@ pub(crate) fn build_and_start_audio_stream(
             if use_asio {
                 "No ASIO output driver found.".to_string()
             } else {
-                "No Windows audio output device found.".to_string()
+                "No audio output device found.".to_string()
             }
         })?
     };

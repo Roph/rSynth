@@ -270,10 +270,17 @@ impl RophSynthApp {
 
                                     ui.horizontal(|ui| {
                                         ui.label("Driver:");
+                                        let default_driver_name = if cfg!(target_os = "windows") {
+                                            "Windows Audio (WASAPI)"
+                                        } else if cfg!(target_os = "macos") {
+                                            "CoreAudio"
+                                        } else {
+                                            "ALSA"
+                                        };
                                         let driver_label = if self.config.use_asio {
                                             "ASIO (Low Latency)"
                                         } else {
-                                            "Windows Audio (WASAPI)"
+                                            default_driver_name
                                         };
                                         ui.add_enabled_ui(!is_recording_audio, |ui| {
                                             egui::ComboBox::from_id_salt("cfg_audio_driver_combo")
@@ -283,7 +290,7 @@ impl RophSynthApp {
                                                     if ui
                                                         .selectable_label(
                                                             !self.config.use_asio,
-                                                            "Windows Audio (WASAPI)",
+                                                            default_driver_name,
                                                         )
                                                         .clicked()
                                                         && self.config.use_asio
@@ -452,7 +459,7 @@ impl RophSynthApp {
                                             .unwrap_or("System Default");
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "ASIO unavailable; currently using Windows Audio: {}",
+                                                "ASIO unavailable; currently using System Audio: {}",
                                                 active_txt
                                             ))
                                             .size(11.0)
@@ -947,7 +954,7 @@ impl RophSynthApp {
                                         ui.add_space(2.0);
                                         ui.label(
                                             egui::RichText::new(
-                                                "Written with Gemini, in Rust, using RustySynth.",
+                                                "Written with Gemini, in Rust, using rsynth-sf (pure-Rust SoundFont 2/3).",
                                             )
                                             .size(10.5)
                                             .italics()
@@ -1075,12 +1082,12 @@ impl RophSynthApp {
                 .show(ctx, |ui| {
                     ui.set_max_width(450.0);
                     ui.label(
-                        "No Global SoundFont (.sf2) is loaded and MIDI Out is currently disabled.",
+                        "No Global SoundFont (.sf2/.sf3) is loaded and MIDI Out is currently disabled.",
                     );
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Load a Global SoundFont (.sf2) to synthesize audio, or enable MIDI Out to play through Windows' default MIDI device.",
+                            "Load a Global SoundFont (.sf2/.sf3) to synthesize audio, or enable MIDI Out to play through the system's default MIDI device.",
                         )
                         .size(11.5)
                         .color(Color32::from_rgb(190, 200, 215)),

@@ -11,8 +11,7 @@ mod ui;
 mod vst;
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +20,7 @@ use std::time::Instant;
 use crossbeam_channel::{unbounded, Sender};
 use eframe::egui;
 use midir::{Ignore, MidiInput, MidiInputConnection};
-use rustysynth::SoundFont;
+use rsynth_sf::{parse_soundfont, SoundFont};
 
 use crate::audio_io::{
     build_and_start_audio_stream, enumerate_audio_output_devices, is_asio_available,
@@ -47,6 +46,9 @@ pub(crate) struct RophSynthApp {
     pub(crate) audio_tx: Sender<AudioCmd>,
     pub(crate) sample_rate: f32,
 
+    // Must be declared before `dsp` and `_audio_stream` so plugin editors drop
+    // before `PluginInstance` / `AEffect` on exit or panic unwind.
+    pub(crate) vst_gui_manager: VstGuiManager,
     pub(crate) dsp: Arc<Mutex<AudioThreadDsp>>,
     pub(crate) _audio_stream: Option<cpal::Stream>,
     pub(crate) asio_available: bool,
@@ -64,6 +66,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) pipe_control: PipeControl,
 
     pub(crate) active_tab: ActiveTab,
+    pub(crate) embedded_sf_cache: Option<Arc<SoundFont>>,
     pub(crate) global_sf2: Option<Arc<SoundFont>>,
     pub(crate) global_sf2_path: Option<PathBuf>,
     pub(crate) global_sf2_catalog: Sf2Catalog,
@@ -99,7 +102,6 @@ pub(crate) struct RophSynthApp {
     pub(crate) next_vst_id: u64,
     pub(crate) channel_vst_ui: [Vec<UiVstInfo>; NUM_CHANNELS],
     pub(crate) master_vst_ui: Vec<UiVstInfo>,
-    pub(crate) vst_gui_manager: VstGuiManager,
 
     pub(crate) open_fx_drawer_ch: Option<usize>,
     pub(crate) show_master_fx_drawer: bool,
@@ -157,7 +159,6 @@ impl RophSynthApp {
             audition_sf2: None,
             audition_bank: 0,
             audition_patch: 0,
-            audition_vel_trim: 1.0,
             audition_synth: None,
             bank_msb: [0; NUM_CHANNELS],
             bank_lsb: [0; NUM_CHANNELS],
@@ -166,7 +167,6 @@ impl RophSynthApp {
             cc11_val: [127; NUM_CHANNELS],
             cc7_gain_smooth: [(100.0_f32 / 127.0).powi(2); NUM_CHANNELS],
             cc11_gain_smooth: [1.0; NUM_CHANNELS],
-            vel_trim_gain: [1.0; NUM_CHANNELS],
             active_notes: [[false; 128]; NUM_CHANNELS],
             rabit_active_notes: [[false; 128]; NUM_CHANNELS],
             audition_notes: [false; 128],
@@ -288,6 +288,7 @@ impl RophSynthApp {
             midi_tx,
             pipe_control,
             active_tab: ActiveTab::Mixer,
+            embedded_sf_cache: None,
             global_sf2: None,
             global_sf2_path: None,
             global_sf2_catalog: Sf2Catalog::default(),
@@ -369,7 +370,7 @@ impl RophSynthApp {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            if ext_lower == "sf2" {
+            if matches!(ext_lower.as_str(), "sf2" | "sf3") {
                 cli_sf2 = Some(p);
             } else if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
                 cli_midi_paths.push(p);
@@ -494,7 +495,9 @@ impl RophSynthApp {
             midi_in.ignore(Ignore::None);
             for p in midi_in.ports() {
                 if let Ok(name) = midi_in.port_name(&p) {
-                    self.midi_port_names.push(name);
+                    if !crate::pipe::is_own_virtual_midi_port_name(name.trim()) {
+                        self.midi_port_names.push(name);
+                    }
                 }
             }
         }
@@ -511,7 +514,17 @@ impl RophSynthApp {
             return;
         };
         midi_in.ignore(Ignore::None);
-        let ports = midi_in.ports();
+        let ports: Vec<_> = midi_in
+            .ports()
+            .into_iter()
+            .filter(|p| {
+                midi_in
+                    .port_name(p)
+                    .ok()
+                    .map(|n| !crate::pipe::is_own_virtual_midi_port_name(n.trim()))
+                    .unwrap_or(true)
+            })
+            .collect();
         let Some(port) = ports.get(port_idx) else {
             return;
         };
@@ -562,13 +575,24 @@ impl RophSynthApp {
         }
     }
 
+    fn parse_sf_from_path(path: &Path) -> Option<Arc<SoundFont>> {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| parse_soundfont(&bytes).ok())
+            .map(Arc::new)
+    }
+
+    fn get_or_load_embedded_sf(&mut self) -> Option<Arc<SoundFont>> {
+        if let Some(cached) = &self.embedded_sf_cache {
+            return Some(Arc::clone(cached));
+        }
+        let sf = Arc::new(parse_soundfont(EMBEDDED_GENERALUSER_SF3).ok()?);
+        self.embedded_sf_cache = Some(Arc::clone(&sf));
+        Some(sf)
+    }
+
     pub(crate) fn load_global_sf2_from_path(&mut self, path: PathBuf) {
-        let Ok(file) = File::open(&path) else {
-            return;
-        };
-        let mut reader = BufReader::new(file);
-        if let Ok(sf2) = SoundFont::new(&mut reader) {
-            let arc_sf2 = Arc::new(sf2);
+        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
                 sf2: Arc::clone(&arc_sf2),
@@ -593,9 +617,7 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_embedded_generaluser_global(&mut self) {
-        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
-        if let Ok(sf2) = SoundFont::new(&mut cursor) {
-            let arc_sf2 = Arc::new(sf2);
+        if let Some(arc_sf2) = self.get_or_load_embedded_sf() {
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let sentinel = PathBuf::from(EMBEDDED_GENERALUSER_ID);
             let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
@@ -621,9 +643,7 @@ impl RophSynthApp {
         if ch >= NUM_CHANNELS {
             return;
         }
-        let mut cursor = std::io::Cursor::new(EMBEDDED_GENERALUSER_SF2);
-        if let Ok(sf2) = SoundFont::new(&mut cursor) {
-            let arc_sf2 = Arc::new(sf2);
+        if let Some(arc_sf2) = self.get_or_load_embedded_sf() {
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
                 ch,
@@ -636,12 +656,7 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_channel_custom_sf2(&mut self, ch: usize, path: PathBuf) {
-        let Ok(file) = File::open(&path) else {
-            return;
-        };
-        let mut reader = BufReader::new(file);
-        if let Ok(sf2) = SoundFont::new(&mut reader) {
-            let arc_sf2 = Arc::new(sf2);
+        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
                 ch,
@@ -1012,22 +1027,18 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_explorer_sf2_from_path(&mut self, path: PathBuf) {
-        if let Ok(file) = File::open(&path) {
-            let mut reader = BufReader::new(file);
-            if let Ok(sf2) = SoundFont::new(&mut reader) {
-                let arc_sf2 = Arc::new(sf2);
-                let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
-                self.explorer_sf2_path = Some(path.clone());
-                self.explorer_catalog = cat.clone();
-                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
-                self.explorer_selected_patch = 0;
-                self.explorer_scroll_to_selected_frames = 3;
-                self.sync_audition_synth();
+        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
+            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
+            self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
+            self.explorer_sf2_path = Some(path.clone());
+            self.explorer_catalog = cat.clone();
+            self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+            self.explorer_selected_patch = 0;
+            self.explorer_scroll_to_selected_frames = 3;
+            self.sync_audition_synth();
 
-                AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
-                self.config.save();
-            }
+            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+            self.config.save();
         }
     }
 
@@ -1270,7 +1281,7 @@ impl RophSynthApp {
 
         match req {
             PendingFileDialog::LoadGlobalSf2 => {
-                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont (.sf2, .sf3)", &["sf2", "sf3"]);
                 if let Some(dir) = &self.config.last_sf2_dir {
                     if !dir.trim().is_empty() {
                         dlg = dlg.set_directory(dir);
@@ -1287,7 +1298,7 @@ impl RophSynthApp {
                 }
             }
             PendingFileDialog::LoadChannelSf2 { ch } => {
-                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont (.sf2, .sf3)", &["sf2", "sf3"]);
                 if let Some(dir) = &self.config.last_sf2_dir {
                     if !dir.trim().is_empty() {
                         dlg = dlg.set_directory(dir);
@@ -1298,7 +1309,7 @@ impl RophSynthApp {
                 }
             }
             PendingFileDialog::BrowseExplorerSf2 => {
-                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]);
+                let mut dlg = rfd::FileDialog::new().add_filter("SoundFont (.sf2, .sf3)", &["sf2", "sf3"]);
                 if let Some(dir) = &self.config.last_sf2_dir {
                     if !dir.trim().is_empty() {
                         dlg = dlg.set_directory(dir);
@@ -1777,8 +1788,7 @@ fn main() {
         wgpu_options.supported_backends = if in_remote_session {
             eframe::egui_wgpu::wgpu::Backends::DX12
         } else {
-            eframe::egui_wgpu::wgpu::Backends::DX12
-                | eframe::egui_wgpu::wgpu::Backends::VULKAN
+            eframe::egui_wgpu::wgpu::Backends::PRIMARY
         };
         native_options.renderer = eframe::Renderer::Wgpu;
         native_options.wgpu_options = wgpu_options;

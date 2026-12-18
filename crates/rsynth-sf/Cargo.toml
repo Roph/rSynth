@@ -1,0 +1,16 @@
+[package]
+name = "rsynth-sf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Pure-Rust SoundFont 2/3 synthesizer for rSynth (derived from fluidsynth-rs)"
+
+[dependencies]
+lewton = "0.10"
+
+[dev-dependencies]
+# Used only by the gain-calibration parity test in tests/rsynth_contract.rs
+# to compare levels against rustysynth. Not linked into the library.
+rustysynth = "1.3"

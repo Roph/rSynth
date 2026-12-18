@@ -60,7 +60,7 @@ impl RophSynthApp {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if ext_lower == "sf2" {
+        if matches!(ext_lower.as_str(), "sf2" | "sf3") {
             return DropFileKind::Sf2;
         }
         if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
@@ -285,7 +285,7 @@ impl RophSynthApp {
                 (
                     rect.expand(3.0),
                     Color32::from_rgb(72, 198, 245),
-                    "Drop .SF2 -> Global SoundFont".to_string(),
+                    "Drop .SF2/.SF3 -> Global SoundFont".to_string(),
                 )
             }
             DropTarget::ChannelSf2(ch) => {
@@ -293,13 +293,13 @@ impl RophSynthApp {
                 (
                     rect,
                     Color32::from_rgb(245, 178, 52),
-                    format!("Drop .SF2 -> Ch {:02}", ch + 1),
+                    format!("Drop .SF2/.SF3 -> Ch {:02}", ch + 1),
                 )
             }
             DropTarget::ExplorerSf2 => (
                 main_rect,
                 Color32::from_rgb(72, 198, 245),
-                "Drop .SF2 -> SoundFont Explorer".to_string(),
+                "Drop .SF2/.SF3 -> SoundFont Explorer".to_string(),
             ),
             DropTarget::MidiAddToPlaylist => {
                 let rect = self.drop_zones.midi_playlist_rect.unwrap_or(main_rect);
