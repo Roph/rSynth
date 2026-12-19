@@ -257,6 +257,35 @@ impl RophSynthApp {
                                             }
                                         }
                                     });
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+
+                                    ui.heading("Demo Session");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Load the built-in Kazenone demo session using GeneralUser GS and start playback on the Mixer tab.",
+                                        )
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(165, 175, 190)),
+                                    );
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .button("Load Default Demo Session")
+                                        .on_hover_text(
+                                            "Loads the embedded Kazenone demo mixer session and MIDI, and starts playback",
+                                        )
+                                        .clicked()
+                                    {
+                                        if self.session_path.is_some()
+                                            && self.has_unsaved_session_changes()
+                                        {
+                                            self.prompt_unsaved_demo = true;
+                                        } else {
+                                            self.show_config_window = false;
+                                            self.load_default_demo_session();
+                                        }
+                                    }
                                 }
 
                                 ConfigTab::Audio => {
@@ -1136,22 +1165,74 @@ impl RophSynthApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_max_width(420.0);
+                    ui.set_max_width(440.0);
                     ui.label(
-                        "Welcome! rSynth needs a soundfont to produce any sound; Would you like to load the embedded GeneralUser GS soundfont? You may load it again in the future by right clicking the Load .SF2 button, or from the config window.",
+                        "Welcome to rSynth! Would you like to load the built-in Kazenone demo session (with GeneralUser GS and an example song) and start playback right away?",
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "You can reload the demo session anytime from Config -> General, or load GeneralUser GS by right-clicking the Load .SF2 button.",
+                        )
+                        .size(11.0)
+                        .color(Color32::from_rgb(175, 185, 200)),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Yes").clicked() {
+                        if ui.button("Load Demo Session").clicked() {
+                            self.prompt_first_run_generaluser = false;
+                            self.config.firstrun = true;
+                            self.config.save();
+                            self.load_default_demo_session();
+                        }
+                        if ui.button("Load GeneralUser Only").clicked() {
                             self.prompt_first_run_generaluser = false;
                             self.config.firstrun = true;
                             self.config.save();
                             self.load_embedded_generaluser_global();
                         }
-                        if ui.button("No").clicked() {
+                        if ui.button("Start Blank").clicked() {
                             self.prompt_first_run_generaluser = false;
                             self.config.firstrun = true;
                             self.config.save();
+                        }
+                    });
+                });
+        }
+
+        if self.prompt_unsaved_demo {
+            let s_name = self
+                .session_name
+                .as_deref()
+                .unwrap_or("Active Session")
+                .to_string();
+            egui::Window::new("Unsaved Session Changes")
+                .id(egui::Id::new("unsaved_demo_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Session '{}' has been modified since it was last saved.",
+                        s_name
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save & Load Demo").clicked() {
+                            if let Some(p) = self.session_path.clone() {
+                                self.save_session_to_path(p);
+                            }
+                            self.prompt_unsaved_demo = false;
+                            self.show_config_window = false;
+                            self.load_default_demo_session();
+                        }
+                        if ui.button("Load Demo Without Saving").clicked() {
+                            self.prompt_unsaved_demo = false;
+                            self.show_config_window = false;
+                            self.load_default_demo_session();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.prompt_unsaved_demo = false;
                         }
                     });
                 });

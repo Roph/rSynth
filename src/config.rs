@@ -9,13 +9,19 @@ use std::time::Instant;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const APP_VERSION: &str = "2.6.1";
+pub(crate) const APP_VERSION: &str = "2.7";
 pub(crate) const NUM_CHANNELS: usize = 16;
 pub(crate) const SYNTH_GAIN: f32 = 1.0;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 pub(crate) const EMBEDDED_GENERALUSER_SF3: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf3");
 pub(crate) const EMBEDDED_GENERALUSER_ID: &str = "<embedded:GeneralUser-GS>";
 pub(crate) const EMBEDDED_GENERALUSER_DISPLAY_NAME: &str = "GeneralUser GS (Built-in)";
+pub(crate) const EMBEDDED_DEMO_SESSION_JSON: &[u8] = include_bytes!("../assets/Kazenone.json");
+pub(crate) const EMBEDDED_DEMO_MIDI_BYTES: &[u8] = include_bytes!("../assets/kazenone.mid");
+pub(crate) const EMBEDDED_DEMO_MIDI_ID: &str = "<embedded:demo/kazenone.mid>";
+pub(crate) const EMBEDDED_DEMO_MIDI_DISPLAY_NAME: &str = "Kazenone.mid";
+
+include!(concat!(env!("OUT_DIR"), "/bundled_midis.rs"));
 
 pub(crate) fn is_embedded_sf2_path(p: &Path) -> bool {
     p == Path::new(EMBEDDED_GENERALUSER_ID)
@@ -28,6 +34,33 @@ pub(crate) fn format_sf2_display_name(p: &Path) -> String {
         p.file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("SoundFont.sf2")
+            .to_string()
+    }
+}
+
+pub(crate) fn is_embedded_midi_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s == EMBEDDED_DEMO_MIDI_ID || BUNDLED_MIDIS.iter().any(|(id, _, _)| *id == s)
+}
+
+pub(crate) fn resolve_embedded_midi_bytes(p: &Path) -> Option<(&'static str, &'static [u8])> {
+    let s = p.to_string_lossy();
+    if s == EMBEDDED_DEMO_MIDI_ID {
+        return Some((EMBEDDED_DEMO_MIDI_DISPLAY_NAME, EMBEDDED_DEMO_MIDI_BYTES));
+    }
+    BUNDLED_MIDIS
+        .iter()
+        .find(|(id, _, _)| *id == s)
+        .map(|(_, name, bytes)| (*name, *bytes))
+}
+
+pub(crate) fn format_midi_display_name(p: &Path) -> String {
+    if let Some((name, _)) = resolve_embedded_midi_bytes(p) {
+        name.to_string()
+    } else {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("song.mid")
             .to_string()
     }
 }

@@ -1276,6 +1276,32 @@ fn collect_starts(
             {
                 continue;
             }
+            // Skip right-channel zones when a matching linked left-channel zone
+            // in the same instrument already renders both channels in one voice
+            // via `linked_right()`, preventing duplicate voices & doubled R gain.
+            let skip_as_linked_right = font
+                .sample_header(usize::from(inst_zone.sample_id))
+                .is_some_and(|rh| {
+                    rh.sample_type & 2 != 0
+                        && rh.sample_type & 0x8000 == 0
+                        && rh.sample_rate > 0
+                        && instrument.zones.iter().any(|lz| {
+                            if !contains(lz.key_lo, lz.key_hi, key)
+                                || !contains(lz.vel_lo, lz.vel_hi, velocity)
+                            {
+                                return false;
+                            }
+                            font.sample_header(usize::from(lz.sample_id)).is_some_and(|lh| {
+                                lh.sample_type & 4 != 0
+                                    && lh.sample_type & 0x8000 == 0
+                                    && lh.sample_rate > 0
+                                    && lh.sample_link == inst_zone.sample_id
+                            })
+                        })
+                });
+            if skip_as_linked_right {
+                continue;
+            }
             let mut nominal = gen::defaults();
             for &(op, amount) in &inst_zone.gens {
                 gen::apply_absolute(&mut nominal, op, amount);

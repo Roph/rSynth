@@ -512,15 +512,9 @@ impl RophSynthApp {
                                                 .midi_selected_idx
                                                 .and_then(|i| self.midi_playlist.get(i).cloned());
                                             self.midi_playlist.sort_by(|a, b| {
-                                                let an = a
-                                                    .file_name()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("")
+                                                let an = format_midi_display_name(a)
                                                     .to_ascii_lowercase();
-                                                let bn = b
-                                                    .file_name()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("")
+                                                let bn = format_midi_display_name(b)
                                                     .to_ascii_lowercase();
                                                 an.cmp(&bn)
                                             });
@@ -572,6 +566,52 @@ impl RophSynthApp {
                                             self.pending_file_dialog =
                                                 Some(PendingFileDialog::AddMidiPlaylistFiles);
                                         }
+
+                                        let mut pick_embedded: Option<PathBuf> = None;
+                                        ui.menu_button(
+                                            egui::RichText::new("Built-in")
+                                                .size(9.5)
+                                                .color(Color32::WHITE),
+                                            |ui| {
+                                                if ui
+                                                    .button(format!(
+                                                        "{} (Demo)",
+                                                        EMBEDDED_DEMO_MIDI_DISPLAY_NAME
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    pick_embedded =
+                                                        Some(PathBuf::from(EMBEDDED_DEMO_MIDI_ID));
+                                                    ui.close_menu();
+                                                }
+                                                if !BUNDLED_MIDIS.is_empty() {
+                                                    ui.separator();
+                                                    for (id, name, _) in BUNDLED_MIDIS {
+                                                        if ui.button(*name).clicked() {
+                                                            pick_embedded =
+                                                                Some(PathBuf::from(*id));
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if let Some(emb_path) = pick_embedded {
+                                            if let Some(existing_idx) = self
+                                                .midi_playlist
+                                                .iter()
+                                                .position(|x| x == &emb_path)
+                                            {
+                                                self.load_midi_at_playlist_index(
+                                                    existing_idx,
+                                                    true,
+                                                );
+                                            } else {
+                                                let new_idx = self.midi_playlist.len();
+                                                self.midi_playlist.push(emb_path);
+                                                self.load_midi_at_playlist_index(new_idx, true);
+                                            }
+                                        }
                                     },
                                 );
                             });
@@ -610,10 +650,7 @@ impl RophSynthApp {
                                                 {
                                                     let is_sel =
                                                         self.midi_selected_idx == Some(idx);
-                                                    let fname = path
-                                                        .file_name()
-                                                        .and_then(|s| s.to_str())
-                                                        .unwrap_or("song.mid");
+                                                    let fname = format_midi_display_name(path);
                                                     let label_txt =
                                                         format!("{:02}. {}", idx + 1, fname);
 

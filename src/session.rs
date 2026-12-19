@@ -475,7 +475,7 @@ impl RophSynthApp {
             .midi_playlist
             .iter()
             .map(PathBuf::from)
-            .filter(|p| p.exists())
+            .filter(|p| is_embedded_midi_path(p) || p.exists())
             .collect();
         self.midi_selected_idx = None;
         self.midi_loaded_song = None;
@@ -536,6 +536,28 @@ impl RophSynthApp {
                     }
                 }
             }
+        }
+        self.last_autosave_tick = Instant::now();
+    }
+
+    pub(crate) fn load_default_demo_session(&mut self) {
+        let Ok(data) = serde_json::from_slice::<MixerSessionData>(EMBEDDED_DEMO_SESSION_JSON)
+        else {
+            show_windows_error_dialog(
+                "Demo Session Error",
+                "Failed to parse the embedded demo session.",
+            );
+            return;
+        };
+
+        self.apply_session_data(&data);
+        self.midi_playlist = vec![PathBuf::from(EMBEDDED_DEMO_MIDI_ID)];
+        self.active_tab = crate::ActiveTab::Mixer;
+        self.session_path = None;
+        self.session_name = Some("Kazenone (Demo)".to_string());
+        self.load_midi_at_playlist_index(0, true);
+        if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+            self.saved_session_snapshot = Some(canonical_json);
         }
         self.last_autosave_tick = Instant::now();
     }

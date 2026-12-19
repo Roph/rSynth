@@ -73,7 +73,11 @@ pub(crate) fn parse_standard_midi_file(path: &Path) -> Result<LoadedMidiSong, St
         .map(|ext| ext.eq_ignore_ascii_case("tbt"))
         .unwrap_or(false);
 
-    let (bytes, tbt_title_opt) = if is_tbt {
+    let (bytes, tbt_title_opt) = if let Some((disp_name, embedded)) =
+        resolve_embedded_midi_bytes(path)
+    {
+        (embedded.to_vec(), Some(disp_name.to_string()))
+    } else if is_tbt {
         let converted = tbt::load_tbt_as_midi_bytes(path)?;
         let title_override = if !converted.metadata.title.trim().is_empty() {
             if !converted.metadata.artist.trim().is_empty() {

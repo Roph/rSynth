@@ -674,16 +674,33 @@ impl Voice {
         let frames = output.len() / 2;
         let mut g = apply_mods(&self.nominal, &self.mods, input);
         gs_controllers(&mut g, input.cc);
-        let pan = g[PAN].clamp(-500.0, 500.0);
-        let angle = (pan + 500.0) / 1000.0 * std::f32::consts::FRAC_PI_2;
         let balance = (f32::from(input.cc[8]) - 64.0) / 64.0;
         let (bal_l, bal_r) = if balance >= 0.0 {
             (cb_to_amp(balance * 960.0), 1.0)
         } else {
             (1.0, cb_to_amp(-balance * 960.0))
         };
-        let left = angle.cos() * bal_l;
-        let right = angle.sin() * bal_r;
+        let (left, right) = if self.stereo && self.nominal[PAN] <= -450.0 {
+            // Standard SF2 stereo pair collapsed from hard-L (-500) + hard-R (+500)
+            // zones into a single stereo voice: treat static pan as centered 1.0/1.0
+            // and apply MIDI/modulator pan offset smoothly across both channels.
+            let eff_pan = (g[PAN] - self.nominal[PAN]).clamp(-500.0, 500.0);
+            let pan_l = if eff_pan > 0.0 {
+                ((500.0 - eff_pan) / 500.0 * std::f32::consts::FRAC_PI_2).sin()
+            } else {
+                1.0
+            };
+            let pan_r = if eff_pan < 0.0 {
+                ((500.0 + eff_pan) / 500.0 * std::f32::consts::FRAC_PI_2).sin()
+            } else {
+                1.0
+            };
+            (pan_l * bal_l, pan_r * bal_r)
+        } else {
+            let pan = g[PAN].clamp(-500.0, 500.0);
+            let angle = (pan + 500.0) / 1000.0 * std::f32::consts::FRAC_PI_2;
+            (angle.cos() * bal_l, angle.sin() * bal_r)
+        };
         let render_right = self.stereo && right.abs() > 1.0e-7;
         let scale_cents = input
             .scale
