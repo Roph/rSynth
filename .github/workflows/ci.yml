@@ -52,10 +52,12 @@ jobs:
             throw "Could not locate asiodrivers.h inside extracted ASIO SDK"
           }
           $sdkRoot = Split-Path (Split-Path $header.FullName -Parent) -Parent
+          $sdkRootSlash = $sdkRoot -replace '\\', '/'
           "CPAL_ASIO_DIR=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $inc = "$sdkRoot\host;$sdkRoot\common;$sdkRoot\host\pc"
+          $inc = "$sdkRoot;$sdkRoot\host;$sdkRoot\common;$sdkRoot\host\pc"
           if ($env:INCLUDE) { $inc = "$inc;$env:INCLUDE" }
           "INCLUDE=$inc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$sdkRootSlash -I$sdkRootSlash/host -I$sdkRootSlash/common -I$sdkRootSlash/host/pc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           if (-not $env:LIBCLANG_PATH -and (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
