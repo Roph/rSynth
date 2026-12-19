@@ -283,6 +283,15 @@ impl Biquad {
         self.enabled = true;
     }
 
+    fn copy_coeffs_from(&mut self, other: &Self) {
+        self.b0 = other.b0;
+        self.b1 = other.b1;
+        self.b2 = other.b2;
+        self.a1 = other.a1;
+        self.a2 = other.a2;
+        self.enabled = other.enabled;
+    }
+
     fn process(&mut self, x: f32) -> f32 {
         if !self.enabled {
             return x;
@@ -352,6 +361,12 @@ pub(crate) struct Voice {
     vib_lfo: Lfo,
     filter: Biquad,
     filter_r: Biquad,
+    ctrl_countdown: u8,
+    cached_filter_cents: f32,
+    cached_filter_q: f32,
+    cached_filter_hp: bool,
+    cached_dyn_ratio: f32,
+    cached_vol_lfo_gain: f32,
 }
 
 impl Voice {
@@ -407,6 +422,12 @@ impl Voice {
             vib_lfo: Lfo::new(-12000.0, 0.0, 44100.0),
             filter: Biquad::new(),
             filter_r: Biquad::new(),
+            ctrl_countdown: 0,
+            cached_filter_cents: f32::NAN,
+            cached_filter_q: f32::NAN,
+            cached_filter_hp: false,
+            cached_dyn_ratio: 1.0,
+            cached_vol_lfo_gain: 1.0,
         }
     }
 
@@ -624,6 +645,12 @@ impl Voice {
             vib_lfo: Lfo::new(init[VIB_LFO_DELAY], init[VIB_LFO_FREQ], output_rate),
             filter: Biquad::new(),
             filter_r: Biquad::new(),
+            ctrl_countdown: 0,
+            cached_filter_cents: f32::NAN,
+            cached_filter_q: f32::NAN,
+            cached_filter_hp: false,
+            cached_dyn_ratio: 1.0,
+            cached_vol_lfo_gain: 1.0,
         };
         true
     }
@@ -686,11 +713,21 @@ impl Voice {
         let q = 0.707_106_77 * 10f32.powf(g[FILTER_Q].clamp(0.0, 960.0) / 200.0);
         let filter_static =
             g[MOD_ENV_TO_FILTER].abs() < 1.0e-3 && g[MOD_LFO_TO_FILTER].abs() < 1.0e-3;
-        let fc = cents_to_hz(g[FILTER_FC].clamp(1500.0, 13500.0));
         if filter_static {
-            self.filter.set_mode(fc, q, output_rate, highpass);
+            let fc_cents = g[FILTER_FC].clamp(1500.0, 13500.0);
+            if self.cached_filter_cents.is_nan()
+                || (fc_cents - self.cached_filter_cents).abs() >= 0.5
+                || (q - self.cached_filter_q).abs() >= 1.0e-4
+                || highpass != self.cached_filter_hp
+            {
+                let fc = cents_to_hz(fc_cents);
+                self.filter.set_mode(fc, q, output_rate, highpass);
+                self.cached_filter_cents = fc_cents;
+                self.cached_filter_q = q;
+                self.cached_filter_hp = highpass;
+            }
             if render_right {
-                self.filter_r.set_mode(fc, q, output_rate, highpass);
+                self.filter_r.copy_coeffs_from(&self.filter);
             }
         }
         let release_tc =
@@ -753,15 +790,31 @@ impl Voice {
             } else {
                 sample_l
             };
-            if !filter_static {
+            let ctrl_tick = self.ctrl_countdown == 0;
+            if ctrl_tick {
+                self.ctrl_countdown = 15;
+            } else {
+                self.ctrl_countdown -= 1;
+            }
+
+            if !filter_static && ctrl_tick {
                 let cents = (g[FILTER_FC]
                     + mod_level * g[MOD_ENV_TO_FILTER]
                     + mod_lfo * g[MOD_LFO_TO_FILTER])
                     .clamp(1500.0, 13500.0);
-                let fc = cents_to_hz(cents);
-                self.filter.set_mode(fc, q, output_rate, highpass);
+                if self.cached_filter_cents.is_nan()
+                    || (cents - self.cached_filter_cents).abs() >= 0.5
+                    || (q - self.cached_filter_q).abs() >= 1.0e-4
+                    || highpass != self.cached_filter_hp
+                {
+                    let fc = cents_to_hz(cents);
+                    self.filter.set_mode(fc, q, output_rate, highpass);
+                    self.cached_filter_cents = cents;
+                    self.cached_filter_q = q;
+                    self.cached_filter_hp = highpass;
+                }
                 if render_right {
-                    self.filter_r.set_mode(fc, q, output_rate, highpass);
+                    self.filter_r.copy_coeffs_from(&self.filter);
                 }
             }
             sample_l = self.filter.process(sample_l);
@@ -780,17 +833,22 @@ impl Voice {
                     self.glide_step = 0.0;
                 }
             }
-            let vib_scale = input.mod_depth / 50.0;
-            let dyn_cents = mod_level * g[MOD_ENV_TO_PITCH]
-                + mod_lfo * g[MOD_LFO_TO_PITCH]
-                + vib_lfo * g[VIB_LFO_TO_PITCH] * vib_scale
-                + self.glide_cents;
-            let ratio = if dyn_cents == 0.0 {
-                static_ratio
-            } else {
-                static_ratio * cents_to_ratio(dyn_cents)
+            if ctrl_tick {
+                let vib_scale = input.mod_depth / 50.0;
+                let dyn_cents = mod_level * g[MOD_ENV_TO_PITCH]
+                    + mod_lfo * g[MOD_LFO_TO_PITCH]
+                    + vib_lfo * g[VIB_LFO_TO_PITCH] * vib_scale
+                    + self.glide_cents;
+                self.cached_dyn_ratio = if dyn_cents == 0.0 {
+                    1.0
+                } else {
+                    cents_to_ratio(dyn_cents)
+                };
+                if has_vol_lfo {
+                    self.cached_vol_lfo_gain = cb_to_amp(-mod_lfo * g[MOD_LFO_TO_VOL]);
+                }
             }
-            .clamp(1.0e-5, 256.0);
+            let ratio = (static_ratio * self.cached_dyn_ratio).clamp(1.0e-5, 256.0);
             self.phase += ratio as f64;
             if self.looping {
                 let span = (self.loop_end - self.loop_start) as f64;
@@ -815,7 +873,7 @@ impl Voice {
             // A positive amount means a positive LFO excursion gets louder.
             let mut amp = atten * vol;
             if has_vol_lfo {
-                amp *= cb_to_amp(-mod_lfo * g[MOD_LFO_TO_VOL]);
+                amp *= self.cached_vol_lfo_gain;
             }
             if self.fade_in > 0 {
                 let done = STEAL_FADE - self.fade_in;

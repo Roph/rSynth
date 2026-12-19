@@ -118,6 +118,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) last_autosave_tick: Instant,
     pub(crate) session_path: Option<PathBuf>,
     pub(crate) session_name: Option<String>,
+    pub(crate) last_window_title: String,
     pub(crate) saved_session_snapshot: Option<String>,
     pub(crate) prompt_restore_autosave: Option<AutosaveFileData>,
     pub(crate) prompt_resume_last_session: Option<PathBuf>,
@@ -334,6 +335,7 @@ impl RophSynthApp {
             last_autosave_tick: Instant::now(),
             session_path: None,
             session_name: None,
+            last_window_title: String::new(),
             saved_session_snapshot: None,
             prompt_restore_autosave,
             prompt_resume_last_session,
@@ -1687,7 +1689,10 @@ impl eframe::App for RophSynthApp {
         } else {
             format!("rSynth {}", APP_VERSION)
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if self.last_window_title != title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
             if self.session_path.is_some() && self.has_unsaved_session_changes() {
@@ -1714,7 +1719,31 @@ impl eframe::App for RophSynthApp {
 
         self.process_pending_file_dialog();
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        let now_ms = self.shared.elapsed_ms();
+        let last_midi_ms = self.shared.global_midi_activity_ms.load(Ordering::Relaxed);
+        let recent_midi = last_midi_ms > 0 && now_ms.saturating_sub(last_midi_ms) < 600;
+        let has_meter_activity = {
+            let meter_live = |c: &ChannelAtomics| {
+                bits_to_f32(c.peak_out_l.load(Ordering::Relaxed)) > 1e-4
+                    || bits_to_f32(c.peak_out_r.load(Ordering::Relaxed)) > 1e-4
+                    || bits_to_f32(c.peak_inst_l.load(Ordering::Relaxed)) > 1e-4
+                    || bits_to_f32(c.peak_inst_r.load(Ordering::Relaxed)) > 1e-4
+            };
+            meter_live(&self.shared.master) || self.shared.channels.iter().any(meter_live)
+        };
+        let ui_active = self.shared.midi_playing.load(Ordering::Relaxed)
+            || self.shared.is_recording.load(Ordering::Relaxed)
+            || self.shared.active_polyphony.load(Ordering::Relaxed) > 0
+            || self.pending_file_dialog.is_some()
+            || recent_midi
+            || has_meter_activity;
+
+        let repaint_delay = if ui_active {
+            std::time::Duration::from_millis(33)
+        } else {
+            std::time::Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(repaint_delay);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1770,7 +1799,8 @@ fn main() {
     let fallback_attempted = raw_args.iter().any(|a| a == "--wgpu-fallback");
     let in_remote_session = is_remote_desktop_session();
 
-    let use_wgpu = force_wgpu || (!force_glow && in_remote_session);
+    let use_wgpu =
+        force_wgpu || (!force_glow && (in_remote_session || cfg!(target_os = "macos")));
 
     let icon = build_app_icon();
     let app_title = format!("rSynth {}", APP_VERSION);
