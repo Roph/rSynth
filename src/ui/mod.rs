@@ -899,7 +899,7 @@ impl RophSynthApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("SF2")
+                                egui::RichText::new("SF")
                                     .size(11.5)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -939,7 +939,7 @@ impl RophSynthApp {
 
                     let load_sf2_resp = ui
                         .add(egui::Button::new(
-                            egui::RichText::new("Load .SF2")
+                            egui::RichText::new("Load .SF2/3")
                                 .size(11.5)
                                 .color(Color32::WHITE),
                         ))
@@ -960,7 +960,7 @@ impl RophSynthApp {
                         .global_sf2_path
                         .as_deref()
                         .map(format_sf2_display_name)
-                        .unwrap_or_else(|| "No .SF2 Loaded".to_string());
+                        .unwrap_or_else(|| "No .SF2/3 Loaded".to_string());
                     let sf2_lbl_resp = ui.label(
                         egui::RichText::new(sf2_label)
                             .size(11.5)
@@ -1187,21 +1187,26 @@ impl RophSynthApp {
                             .monospace()
                             .color(Color32::from_rgb(240, 205, 130)),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("MIDI Panic")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("MIDI Panic")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(145, 45, 55)),
                             )
-                            .fill(Color32::from_rgb(145, 45, 55)),
-                        )
-                        .on_hover_text("Immediately silence all playing notes across all channels")
-                        .clicked()
-                    {
-                        let _ = self.audio_tx.send(AudioCmd::AllNotesOff);
-                    }
+                            .on_hover_text(
+                                "Immediately silence all playing notes across all channels",
+                            )
+                            .clicked()
+                        {
+                            let _ = self.audio_tx.send(AudioCmd::AllNotesOff);
+                        }
+                    });
                 });
             });
     }

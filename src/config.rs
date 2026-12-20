@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const APP_VERSION: &str = "2.7";
 pub(crate) const NUM_CHANNELS: usize = 16;
-pub(crate) const SYNTH_GAIN: f32 = 1.0;
+pub(crate) const SYNTH_GAIN: f32 = 0.4;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 pub(crate) const EMBEDDED_GENERALUSER_SF3: &[u8] = include_bytes!("../assets/GeneralUser-GS.sf3");
 pub(crate) const EMBEDDED_GENERALUSER_ID: &str = "<embedded:GeneralUser-GS>";
@@ -33,7 +33,7 @@ pub(crate) fn format_sf2_display_name(p: &Path) -> String {
     } else {
         p.file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("SoundFont.sf2")
+            .unwrap_or("SoundFont.sf2/3")
             .to_string()
     }
 }
@@ -80,6 +80,9 @@ pub(crate) fn default_note_dim_after_ms() -> u32 {
 pub(crate) fn default_note_dim_percent() -> u32 {
     60
 }
+pub(crate) fn default_synth_gain() -> f32 {
+    SYNTH_GAIN
+}
 
 // ============================================================================
 // PERSISTENT APPLICATION CONFIG (rSynth Config.json) & AUTOSAVE
@@ -110,6 +113,8 @@ pub(crate) struct AppConfig {
     pub(crate) note_dim_after_ms: u32,
     #[serde(default = "default_note_dim_percent")]
     pub(crate) note_dim_percent: u32,
+    #[serde(default = "default_synth_gain")]
+    pub(crate) synth_gain: f32,
     #[serde(default)]
     pub(crate) use_asio: bool,
     #[serde(default)]
@@ -151,6 +156,7 @@ impl Default for AppConfig {
             note_fade_ms: 150,
             note_dim_after_ms: 750,
             note_dim_percent: 60,
+            synth_gain: SYNTH_GAIN,
             use_asio: false,
             audio_output_device: None,
             audio_buffer_size: None,
@@ -262,6 +268,11 @@ impl AppConfig {
                 loaded.note_fade_ms = loaded.note_fade_ms.min(1500);
                 loaded.note_dim_after_ms = loaded.note_dim_after_ms.min(5000);
                 loaded.note_dim_percent = loaded.note_dim_percent.min(100);
+                loaded.synth_gain = if loaded.synth_gain.is_finite() {
+                    loaded.synth_gain.clamp(0.05, 2.0)
+                } else {
+                    SYNTH_GAIN
+                };
                 if loaded.autosave_minutes == 0 {
                     loaded.autosave_minutes = 5;
                 } else {
@@ -763,7 +774,10 @@ pub(crate) fn level_to_meter_norm(linear: f32) -> f32 {
         return 0.0;
     }
     let db = 20.0 * linear.log10();
-    ((db + 60.0) / 66.0).clamp(0.0, 1.0)
+    // Extend floor to -66 dBFS and apply a concave curve to boost quiet-level visibility
+    // while keeping strong sensitivity compression near the yellow/red top end.
+    let t = ((db + 66.0) / 72.0).clamp(0.0, 1.0);
+    t.powf(0.68)
 }
 
 pub(crate) struct ChannelAtomics {
@@ -838,7 +852,15 @@ impl ChannelAtomics {
         }
     }
 
-    pub(crate) fn update_peaks(&self, inst_l: f32, inst_r: f32, out_l: f32, out_r: f32) {
+    pub(crate) fn update_peaks(
+        &self,
+        inst_l: f32,
+        inst_r: f32,
+        out_l: f32,
+        out_r: f32,
+        clip_l_hit: bool,
+        clip_r_hit: bool,
+    ) {
         let decay = |cur: f32, prev: f32| -> f32 {
             let v = cur.max(prev * 0.88);
             if v < 1.0e-6 { 0.0 } else { v }
@@ -857,10 +879,10 @@ impl ChannelAtomics {
         self.peak_out_r
             .store(f32_to_bits(decay(out_r, prev_or)), Ordering::Relaxed);
 
-        if out_l > 1.0 {
+        if clip_l_hit {
             self.clip_l.store(true, Ordering::Relaxed);
         }
-        if out_r > 1.0 {
+        if clip_r_hit {
             self.clip_r.store(true, Ordering::Relaxed);
         }
     }
@@ -888,6 +910,7 @@ pub(crate) struct SharedMixerState {
     pub(crate) note_fade_ms: AtomicU32,
     pub(crate) note_dim_after_ms: AtomicU32,
     pub(crate) note_dim_percent: AtomicU32,
+    pub(crate) synth_gain_bits: AtomicU32,
     pub(crate) cc_map: [AtomicU32; 128],
     pub(crate) preset_names: Mutex<Vec<String>>,
     pub(crate) channel_bank_patch: Mutex<[(u16, u8); NUM_CHANNELS]>,
@@ -944,6 +967,7 @@ impl SharedMixerState {
             note_fade_ms: AtomicU32::new(cfg.note_fade_ms.min(1500)),
             note_dim_after_ms: AtomicU32::new(cfg.note_dim_after_ms.min(5000)),
             note_dim_percent: AtomicU32::new(cfg.note_dim_percent.min(100)),
+            synth_gain_bits: AtomicU32::new(f32_to_bits(cfg.synth_gain.clamp(0.05, 2.0))),
             cc_map,
             preset_names: Mutex::new(preset_names),
             channel_bank_patch: Mutex::new(bank_patch),

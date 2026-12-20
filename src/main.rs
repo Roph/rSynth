@@ -124,6 +124,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) prompt_resume_last_session: Option<PathBuf>,
     pub(crate) prompt_unsaved_exit: bool,
     pub(crate) prompt_unsaved_demo: bool,
+    pub(crate) prompt_reset_all: bool,
     pub(crate) prompt_missing_midi_output: bool,
     pub(crate) prompt_debug_enabled: bool,
     pub(crate) prompt_first_run_generaluser: bool,
@@ -167,8 +168,7 @@ impl RophSynthApp {
             program: [0; NUM_CHANNELS],
             cc7_val: [100; NUM_CHANNELS],
             cc11_val: [127; NUM_CHANNELS],
-            cc7_gain_smooth: [(100.0_f32 / 127.0).powi(2); NUM_CHANNELS],
-            cc11_gain_smooth: [1.0; NUM_CHANNELS],
+            synth_gain: config.synth_gain.clamp(0.05, 2.0),
             active_notes: [[false; 128]; NUM_CHANNELS],
             rabit_active_notes: [[false; 128]; NUM_CHANNELS],
             audition_notes: [false; 128],
@@ -342,6 +342,7 @@ impl RophSynthApp {
             prompt_resume_last_session,
             prompt_unsaved_exit: false,
             prompt_unsaved_demo: false,
+            prompt_reset_all: false,
             prompt_missing_midi_output: false,
             prompt_debug_enabled: debug_initial,
             prompt_first_run_generaluser: false,
@@ -682,6 +683,97 @@ impl RophSynthApp {
         let _ = self
             .audio_tx
             .send(AudioCmd::LoadChannelSf2 { ch, sf2: None });
+    }
+
+    pub(crate) fn reset_all_to_defaults(&mut self) {
+        let reset_strip = |c: &ChannelAtomics, is_master: bool| {
+            c.fader_l_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+            c.fader_r_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+            c.linked.store(true, Ordering::Relaxed);
+            c.pan.store(f32_to_bits(0.0), Ordering::Relaxed);
+            c.mute.store(false, Ordering::Relaxed);
+            c.solo.store(false, Ordering::Relaxed);
+            c.emphasis.store(false, Ordering::Relaxed);
+            c.limiter.store(is_master, Ordering::Relaxed);
+            c.fx_enabled.store(true, Ordering::Relaxed);
+            c.reverb_enabled.store(true, Ordering::Relaxed);
+            c.reverb_algo.store(0, Ordering::Relaxed);
+            c.reverb_mix.store(f32_to_bits(-12.0), Ordering::Relaxed);
+            c.reverb_dry_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+            c.reverb_size.store(f32_to_bits(0.60), Ordering::Relaxed);
+            c.reverb_width.store(f32_to_bits(1.0), Ordering::Relaxed);
+            c.reverb_damp.store(f32_to_bits(0.50), Ordering::Relaxed);
+            c.reverb_feedback.store(f32_to_bits(0.75), Ordering::Relaxed);
+            c.eq_enabled.store(true, Ordering::Relaxed);
+            c.eq_preamp_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+            for b in 0..12 {
+                c.eq_bands_db[b].store(f32_to_bits(0.0), Ordering::Relaxed);
+            }
+        };
+
+        // Stop & clear MIDI playback and reset player transport parameters
+        let _ = self.audio_tx.send(AudioCmd::ClearMidiSong);
+        self.midi_loaded_song = None;
+        self.midi_selected_idx = None;
+        self.shared
+            .midi_tempo_pct_bits
+            .store(f32_to_bits(100.0), Ordering::Relaxed);
+        self.shared.midi_key_shift.store(0, Ordering::Relaxed);
+        self.shared
+            .midi_current_bpm_bits
+            .store(f32_to_bits(120.0), Ordering::Relaxed);
+
+        // Unload all channel & master VSTs and close drawers
+        for ch in 0..NUM_CHANNELS {
+            self.unload_all_channel_vsts(ch);
+        }
+        self.unload_all_master_vsts();
+        self.open_fx_drawer_ch = None;
+        self.show_master_fx_drawer = false;
+
+        // Reset all 16 channel strips + Master strip to cold-open defaults
+        for ch in 0..NUM_CHANNELS {
+            reset_strip(&self.shared.channels[ch], false);
+        }
+        reset_strip(&self.shared.master, true);
+        self.shared.soft_limiter_mode.store(true, Ordering::Relaxed);
+        self.shared.meter_post_fader.store(true, Ordering::Relaxed);
+
+        // Clear per-channel custom SoundFonts and locked presets
+        for ch in 0..NUM_CHANNELS {
+            self.channel_custom_sf2[ch] = None;
+            self.channel_custom_sf2_path[ch] = None;
+            self.channel_custom_catalog[ch] = None;
+            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 { ch, sf2: None });
+            self.channel_locked_preset[ch] = None;
+            let _ = self.audio_tx.send(AudioCmd::SetChannelLock { ch, lock: None });
+        }
+
+        // Clear global SoundFont and explorer state (then reload GeneralUser GS if configured)
+        self.global_sf2 = None;
+        self.global_sf2_path = None;
+        self.global_sf2_catalog = Sf2Catalog::default();
+        self.explorer_sf2 = None;
+        self.explorer_sf2_path = None;
+        self.explorer_catalog = Sf2Catalog::default();
+        self.explorer_selected_bank = 0;
+        self.explorer_selected_patch = 0;
+        self.explorer_held_key = None;
+        self.sf2_search_open = false;
+        self.sf2_search_query.clear();
+        self.sf2_search_match_idx = 0;
+        let _ = self.audio_tx.send(AudioCmd::ClearGlobalSf2);
+        let _ = self.audio_tx.send(AudioCmd::ResetMidiEngineState);
+
+        if self.config.always_load_generaluser_gs {
+            self.load_embedded_generaluser_global();
+        }
+
+        // Clear meters, clip LEDs, and active session association
+        self.shared.clear_all_peaks();
+        self.session_path = None;
+        self.session_name = None;
+        self.saved_session_snapshot = None;
     }
 
     pub(crate) fn assign_explorer_instrument_to_channel(&mut self, ch: usize) {
@@ -1811,6 +1903,9 @@ fn main() {
             .with_title(&app_title)
             .with_inner_size([972.0, 655.0])
             .with_min_inner_size([972.0, 655.0])
+            .with_max_inner_size([972.0, 655.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
             .with_icon(icon),
         ..Default::default()
     };

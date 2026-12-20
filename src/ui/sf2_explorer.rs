@@ -17,13 +17,13 @@ impl RophSynthApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Browse .SF2 to Explore...").clicked() {
+                    if ui.button("Browse .SF2/3 to Explore...").clicked() {
                         self.pending_file_dialog = Some(PendingFileDialog::BrowseExplorerSf2);
                     }
 
                     if self.global_sf2.is_some()
                         && self.explorer_sf2_path != self.global_sf2_path
-                        && ui.button("Sync to Global .SF2").clicked()
+                        && ui.button("Sync to Global .SF2/3").clicked()
                     {
                         self.explorer_sf2 = self.global_sf2.clone();
                         self.explorer_sf2_path = self.global_sf2_path.clone();
@@ -63,7 +63,7 @@ impl RophSynthApp {
                     ui.centered_and_justified(|ui| {
                         ui.label(
                             egui::RichText::new(
-                                "Load a SoundFont via 'Load .SF2' or 'Browse .SF2 to Explore...' to inspect patches and banks.",
+                                "Load a SoundFont via 'Load .SF2/3' or 'Browse .SF2/3 to Explore...' to inspect patches and banks.",
                             )
                             .size(14.0)
                             .color(Color32::from_rgb(180, 188, 200)),
@@ -399,8 +399,8 @@ impl RophSynthApp {
                                 Vec2::new(p_col_w, hdr_h),
                             );
                             search_anchor_pos = Some(Pos2::new(
-                                p_hdr_rect.left() + 4.0,
-                                p_hdr_rect.bottom() + 4.0,
+                                p_hdr_rect.right() + 4.0,
+                                p_hdr_rect.top(),
                             ));
                             let search_btn_resp = ui
                                 .interact(
@@ -507,15 +507,17 @@ impl RophSynthApp {
                                         Color32::from_rgb(75, 175, 225),
                                     ))
                                     .rounding(Rounding::same(4.0))
-                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 1.0))
                                     .show(ui, |ui| {
+                                        ui.set_max_height(20.0);
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.spacing_mut().item_spacing.x = 4.0;
                                             let edit_resp = ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.sf2_search_query,
                                                 )
-                                                .desired_width(190.0)
+                                                .desired_width(180.0)
+                                                .margin(Vec2::new(4.0, 1.0))
                                                 .hint_text("Find instrument..."),
                                             );
                                             if self.sf2_search_focus_next {
@@ -573,7 +575,7 @@ impl RophSynthApp {
                                                 .add_enabled(
                                                     matches.len() > 1,
                                                     egui::Button::new("<")
-                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                        .min_size(Vec2::new(18.0, 18.0)),
                                                 )
                                                 .on_hover_text("Previous match (Shift+Enter)")
                                                 .clicked()
@@ -590,7 +592,7 @@ impl RophSynthApp {
                                                 .add_enabled(
                                                     matches.len() > 1,
                                                     egui::Button::new(">")
-                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                        .min_size(Vec2::new(18.0, 18.0)),
                                                 )
                                                 .on_hover_text("Next match (Enter)")
                                                 .clicked()
@@ -604,7 +606,7 @@ impl RophSynthApp {
                                             if ui
                                                 .add(
                                                     egui::Button::new("X")
-                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                        .min_size(Vec2::new(18.0, 18.0)),
                                                 )
                                                 .on_hover_text("Close search (Esc)")
                                                 .clicked()

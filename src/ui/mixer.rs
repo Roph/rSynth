@@ -280,7 +280,7 @@ impl RophSynthApp {
                                         self.show_master_fx_drawer = !self.show_master_fx_drawer;
                                     }
 
-                                    ui.add_space(10.0);
+                                    ui.add_space(6.0);
                                     if ui
                                         .add_sized(
                                             [96.0, 22.0],
@@ -324,8 +324,28 @@ impl RophSynthApp {
                                             .store(true, Ordering::Relaxed);
                                     }
 
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized(
+                                            [96.0, 22.0],
+                                            egui::Button::new(
+                                                egui::RichText::new("Reset")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(112, 28, 36)),
+                                        )
+                                        .on_hover_text(
+                                            "Reset all channels, Master, FX, VSTs, MIDI playback, and SoundFont to defaults (asks for confirmation)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.prompt_reset_all = true;
+                                    }
+
                                     if self.shared.is_recording.load(Ordering::Relaxed) {
-                                        ui.add_space(14.0);
+                                        ui.add_space(10.0);
                                         ui.label(
                                             egui::RichText::new("● RECORDING WAV")
                                                 .size(9.5)
@@ -411,7 +431,7 @@ impl RophSynthApp {
                                             .inner_margin(egui::Margin::symmetric(2.0, 0.0))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    egui::RichText::new("SF2")
+                                                    egui::RichText::new("SF")
                                                         .size(8.0)
                                                         .strong()
                                                         .color(Color32::from_rgb(20, 20, 24)),
@@ -449,7 +469,7 @@ impl RophSynthApp {
                         let mut hover_tip = format!("Ch {:02}: {}", ch + 1, preset_name);
                         if let Some(p) = &self.channel_custom_sf2_path[ch] {
                             hover_tip.push_str(&format!(
-                                "\nCustom SF2: {}",
+                                "\nCustom SoundFont: {}",
                                 format_sf2_display_name(p)
                             ));
                         }
@@ -457,7 +477,7 @@ impl RophSynthApp {
                             hover_tip
                                 .push_str(&format!("\nLocked Preset: Bank {} / Patch {}", lb, lp));
                         }
-                        hover_tip.push_str("\n(Right-click header for SF2 options)");
+                        hover_tip.push_str("\n(Right-click header for SoundFont options)");
 
                         let header_click = header_resp
                             .interact(Sense::click())
@@ -465,7 +485,7 @@ impl RophSynthApp {
 
                         header_click.context_menu(|ui| {
                             if self.channel_custom_sf2[ch].is_some() || self.global_sf2.is_some() {
-                                if ui.button("Locate Instrument in SF2 Tab").clicked() {
+                                if ui.button("Locate Instrument in SF Tab").clicked() {
                                     self.locate_channel_instrument_in_explorer(ch);
                                     ui.close_menu();
                                 }
@@ -473,7 +493,7 @@ impl RophSynthApp {
                             }
 
                             if ui
-                                .button(format!("Load Custom .SF2 for Channel {}...", ch + 1))
+                                .button(format!("Load Custom .SF2/3 for Channel {}...", ch + 1))
                                 .clicked()
                             {
                                 self.pending_file_dialog =
@@ -482,7 +502,7 @@ impl RophSynthApp {
                             }
 
                             if has_custom_sf2 {
-                                if ui.button("Revert to Global .SF2").clicked() {
+                                if ui.button("Revert to Global .SF2/3").clicked() {
                                     self.revert_channel_custom_sf2(ch);
                                     ui.close_menu();
                                 }

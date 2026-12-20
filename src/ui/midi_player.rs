@@ -93,42 +93,87 @@ impl RophSynthApp {
                                     .rounding(Rounding::same(2.0))
                                     .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                     .show(ui, |ui| {
-                                        ui.set_width(lcd_w - 14.0);
-                                        ui.horizontal(|ui| {
-                                            let song_title = self
-                                                .midi_loaded_song
-                                                .as_ref()
-                                                .map(|s| s.file_name.as_str())
-                                                .unwrap_or("No MIDI File Loaded");
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(song_title)
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(125, 232, 248)),
-                                                )
-                                                .truncate(),
+                                        let inner_w = (lcd_w - 14.0).max(96.0);
+                                        let (lcd_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(inner_w, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        let song_title = self
+                                            .midi_loaded_song
+                                            .as_ref()
+                                            .map(|s| s.file_name.as_str())
+                                            .unwrap_or("No MIDI File Loaded");
+                                        let bpm_txt = format!(
+                                            "{:.0} BPM | {} / {}",
+                                            cur_bpm,
+                                            format_mm_ss(pos_sec),
+                                            format_mm_ss(dur_sec)
+                                        );
+                                        let bpm_col = Color32::from_rgb(170, 240, 250);
+                                        let bpm_galley = ui.painter().layout_no_wrap(
+                                            bpm_txt,
+                                            FontId::monospace(10.5),
+                                            bpm_col,
+                                        );
+                                        let bpm_w = bpm_galley.size().x;
+                                        let bpm_pos = Pos2::new(
+                                            lcd_rect.right() - bpm_w,
+                                            lcd_rect.center().y - bpm_galley.size().y * 0.5,
+                                        );
+                                        ui.painter().galley(bpm_pos, bpm_galley, bpm_col);
+
+                                        let gap_w = 10.0;
+                                        let title_avail_w = (inner_w - bpm_w - gap_w).max(20.0);
+                                        let title_rect = Rect::from_min_max(
+                                            lcd_rect.min,
+                                            Pos2::new(lcd_rect.min.x + title_avail_w, lcd_rect.max.y),
+                                        );
+                                        let title_col = Color32::from_rgb(125, 232, 248);
+                                        let title_galley = ui.painter().layout_no_wrap(
+                                            song_title.to_string(),
+                                            FontId::proportional(11.0),
+                                            title_col,
+                                        );
+                                        let title_w = title_galley.size().x;
+                                        let title_y =
+                                            title_rect.center().y - title_galley.size().y * 0.5;
+                                        let title_painter = ui.painter_at(title_rect);
+                                        if title_w <= title_avail_w {
+                                            title_painter.galley(
+                                                Pos2::new(title_rect.left(), title_y),
+                                                title_galley,
+                                                title_col,
                                             );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let bpm_txt = format!(
-                                                        "{:.0} BPM | {} / {}",
-                                                        cur_bpm,
-                                                        format_mm_ss(pos_sec),
-                                                        format_mm_ss(dur_sec)
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(bpm_txt)
-                                                            .size(10.5)
-                                                            .monospace()
-                                                            .color(Color32::from_rgb(
-                                                                170, 240, 250,
-                                                            )),
-                                                    );
-                                                },
+                                        } else {
+                                            let wrap_gap = 36.0_f32;
+                                            let cycle_dist = title_w + wrap_gap;
+                                            let speed_px_s = 32.0_f64;
+                                            let pause_s = 1.5_f64;
+                                            let scroll_s = (cycle_dist as f64) / speed_px_s;
+                                            let total_s = pause_s + scroll_s;
+                                            let t = ctx.input(|i| i.time) % total_s;
+                                            let offset = if t < pause_s {
+                                                0.0_f32
+                                            } else {
+                                                ((t - pause_s) * speed_px_s) as f32
+                                            };
+                                            title_painter.galley(
+                                                Pos2::new(title_rect.left() - offset, title_y),
+                                                title_galley.clone(),
+                                                title_col,
                                             );
-                                        });
+                                            title_painter.galley(
+                                                Pos2::new(
+                                                    title_rect.left() - offset + cycle_dist,
+                                                    title_y,
+                                                ),
+                                                title_galley,
+                                                title_col,
+                                            );
+                                            ctx.request_repaint_after(
+                                                std::time::Duration::from_millis(33),
+                                            );
+                                        }
                                     });
 
                                 let midi_out_on =
@@ -985,7 +1030,7 @@ impl RophSynthApp {
                                         txt_col,
                                     );
                                     if inst_resp
-                                        .on_hover_text("Click to locate instrument in SF2 Explorer")
+                                        .on_hover_text("Click to locate instrument in SF Explorer")
                                         .clicked()
                                     {
                                         locate_ch = Some(ch);

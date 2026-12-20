@@ -31,7 +31,7 @@ impl RophSynthApp {
                         }
                         ui.label(
                             egui::RichText::new(
-                                "Logs MIDI Note-On, zone-safe velocity scaling, SF2 attenuation, and render peaks.",
+                                "Logs MIDI Note-On, zone-safe velocity scaling, SoundFont attenuation, and render peaks.",
                             )
                             .size(11.0)
                             .color(Color32::from_rgb(170, 180, 195)),
@@ -170,7 +170,7 @@ impl RophSynthApp {
 
                                     render_dir_row(
                                         ui,
-                                        "SoundFonts (.sf2):",
+                                        "SoundFonts:",
                                         &mut self.config.last_sf2_dir,
                                         ConfigDirTarget::Sf2,
                                     );
@@ -715,6 +715,43 @@ impl RophSynthApp {
                                             config_dirty = true;
                                         }
                                     });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let gain_tip = "Linear output gain (headroom) of the rsynth-sf engine (default: 0.40). Lower values prevent loud chords and multi-channel mixes from clipping or engaging limiters; higher values boost quiet SoundFonts.";
+                                        ui.add_sized(
+                                            [85.0, 20.0],
+                                            egui::Label::new("Synth Gain:"),
+                                        )
+                                        .on_hover_text(gain_tip);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.config.synth_gain,
+                                                    0.05..=2.0,
+                                                )
+                                                .fixed_decimals(2)
+                                                .step_by(0.01),
+                                            )
+                                            .on_hover_text(gain_tip)
+                                            .changed()
+                                        {
+                                            config_dirty = true;
+                                            let _ = self
+                                                .audio_tx
+                                                .send(AudioCmd::SetSynthGain(self.config.synth_gain));
+                                        }
+                                        if ui
+                                            .button("Reset")
+                                            .on_hover_text("Reset Synth Gain to default (0.40)")
+                                            .clicked()
+                                        {
+                                            self.config.synth_gain = SYNTH_GAIN;
+                                            config_dirty = true;
+                                            let _ = self
+                                                .audio_tx
+                                                .send(AudioCmd::SetSynthGain(SYNTH_GAIN));
+                                        }
+                                    });
 
                                     ui.separator();
 
@@ -924,7 +961,7 @@ impl RophSynthApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "A 16-bus SoundFont (.sf2) workstation, MIDI player, and hardware-style mixing console with per-channel DSP, VST2 hosting, and SoundFont inspection.",
+                                        "A 16-bus SoundFont (.sf2/.sf3) workstation, MIDI player, and hardware-style mixing console with per-channel DSP, VST2 hosting, and SoundFont inspection.",
                                     )
                                     .size(11.5)
                                     .color(Color32::from_rgb(195, 205, 220)),
@@ -1123,7 +1160,7 @@ impl RophSynthApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Load SoundFont (.sf2)...").clicked() {
+                        if ui.button("Load SoundFont (.sf2/.sf3)...").clicked() {
                             self.prompt_missing_midi_output = false;
                             self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);
                         }
@@ -1172,7 +1209,7 @@ impl RophSynthApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "You can reload the demo session anytime from Config -> General, or load GeneralUser GS by right-clicking the Load .SF2 button.",
+                            "You can reload the demo session anytime from Config -> General, or load GeneralUser GS by right-clicking the Load .SF2/3 button.",
                         )
                         .size(11.0)
                         .color(Color32::from_rgb(175, 185, 200)),
@@ -1233,6 +1270,55 @@ impl RophSynthApp {
                         }
                         if ui.button("Cancel").clicked() {
                             self.prompt_unsaved_demo = false;
+                        }
+                    });
+                });
+        }
+
+        if self.prompt_reset_all {
+            let reload_gu = self.config.always_load_generaluser_gs;
+            let sf_note = if reload_gu {
+                "Your global SoundFont will be reset to the built-in GeneralUser GS (per your Audio config)."
+            } else {
+                "Your global SoundFont will be unloaded."
+            };
+            egui::Window::new("Reset Mixer & Session?")
+                .id(egui::Id::new("reset_all_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        "This will reset all 16 channels, Master controls, reverb, EQ, and limiter settings back to their default state.",
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "All loaded channel and Master VST plugins will be unloaded, custom per-channel SoundFonts and locks will be cleared, MIDI playback will stop, and {}",
+                            sf_note
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(205, 195, 195)),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Reset Everything")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(122, 30, 38)),
+                            )
+                            .clicked()
+                        {
+                            self.prompt_reset_all = false;
+                            self.reset_all_to_defaults();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.prompt_reset_all = false;
                         }
                     });
                 });

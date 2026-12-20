@@ -1,9 +1,9 @@
-name: CI
+name: Release
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 env:
@@ -73,21 +73,74 @@ jobs:
       - name: Build Release Binary
         run: cargo build --release --bin rSynth --locked
 
-      - name: Package Binary (Unix)
-        if: runner.os != 'Windows'
+      - name: Package Binary (Linux)
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          cp target/release/rSynth dist/rSynth
-          chmod +x dist/rSynth
-          cp README.md LICENSE.md dist/
+          mkdir -p dist stage
+          cp target/release/rSynth stage/rSynth
+          chmod +x stage/rSynth
+          cp README.md LICENSE.md stage/
+          tar -czf dist/rSynth-linux-x86_64.tar.gz -C stage rSynth README.md LICENSE.md
+
+      - name: Package App Bundle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p dist rSynth.app/Contents/MacOS rSynth.app/Contents/Resources
+          cp target/release/rSynth rSynth.app/Contents/MacOS/rSynth
+          chmod +x rSynth.app/Contents/MacOS/rSynth
+
+          # Generate rSynth.icns from assets/logo.png using built-in macOS tools
+          ICONSET=$(mktemp -d)/rSynth.iconset
+          mkdir -p "$ICONSET"
+          for size in 16 32 128 256 512; do
+            sips -s format png -z "$size" "$size" assets/logo.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -s format png -z "$double" "$double" assets/logo.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o rSynth.app/Contents/Resources/rSynth.icns
+          rm -rf "$(dirname "$ICONSET")"
+
+          APP_VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          cat > rSynth.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>rSynth</string>
+            <key>CFBundleIdentifier</key>
+            <string>eu.roph.rsynth</string>
+            <key>CFBundleName</key>
+            <string>rSynth</string>
+            <key>CFBundleDisplayName</key>
+            <string>rSynth</string>
+            <key>CFBundleIconFile</key>
+            <string>rSynth</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VERSION}</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - rSynth.app
+          ditto -c -k --keepParent rSynth.app dist/rSynth-macos-arm64.zip
 
       - name: Package Binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/rSynth.exe dist/rSynth.exe
-          Copy-Item README.md, LICENSE.md dist/
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target/release/rSynth.exe, README.md, LICENSE.md stage/
+          Compress-Archive -Path stage/* -DestinationPath dist/rSynth-windows-x86_64.zip -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
@@ -96,4 +149,24 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish Release Assets
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attach Assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          fail_on_unmatched_files: true
 

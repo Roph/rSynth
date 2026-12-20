@@ -456,6 +456,7 @@ pub(crate) enum AudioCmd {
     LoadGlobalSf2 {
         sf2: Arc<SoundFont>,
     },
+    ClearGlobalSf2,
     LoadChannelSf2 {
         ch: usize,
         sf2: Option<Arc<SoundFont>>,
@@ -555,17 +556,18 @@ pub(crate) enum AudioCmd {
         target_sec: f64,
     },
     SetMidiOutEnabled(bool),
+    SetSynthGain(f32),
 }
 
 // ============================================================================
 // PER-CHANNEL SYNTH REBUILD HELPER
 // ============================================================================
-fn make_synth(sf: &Arc<SoundFont>, sample_rate_hz: f32) -> Synth {
+fn make_synth(sf: &Arc<SoundFont>, sample_rate_hz: f32, gain: f32) -> Synth {
     let mut synth = Synth::new(Settings {
         sample_rate: sample_rate_hz,
         polyphony: 256,
         channels: NUM_CHANNELS,
-        gain: SYNTH_GAIN,
+        gain: gain.clamp(0.05, 2.0),
         bank_select: BankSelect::Gs,
         interpolation: Interpolation::Point4,
         reverb: true,
@@ -586,14 +588,17 @@ pub(crate) fn rebuild_channel_synth(
     b_msb: &[u8; NUM_CHANNELS],
     b_lsb: &[u8; NUM_CHANNELS],
     prog: &[u8; NUM_CHANNELS],
+    cc7_arr: &[u8; NUM_CHANNELS],
+    cc11_arr: &[u8; NUM_CHANNELS],
+    synth_gain: f32,
     shared_audio: &SharedMixerState,
     sample_rate_hz: f32,
 ) {
     let effective_sf2 = c_sf2s[ch].as_ref().or(g_sf2.as_ref());
     if let Some(sf2) = effective_sf2 {
-        let mut synth = make_synth(sf2, sample_rate_hz);
-        let _ = synth.process_midi_message(ch as u8, 0xB0, 7, 127);
-        let _ = synth.process_midi_message(ch as u8, 0xB0, 11, 127);
+        let mut synth = make_synth(sf2, sample_rate_hz, synth_gain);
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 7, cc7_arr[ch] & 0x7F);
+        let _ = synth.process_midi_message(ch as u8, 0xB0, 11, cc11_arr[ch] & 0x7F);
 
         let (bank, p) = if let Some((lb, lp)) = locked_arr[ch] {
             (lb, lp)
@@ -919,8 +924,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) program: [u8; NUM_CHANNELS],
     pub(crate) cc7_val: [u8; NUM_CHANNELS],
     pub(crate) cc11_val: [u8; NUM_CHANNELS],
-    pub(crate) cc7_gain_smooth: [f32; NUM_CHANNELS],
-    pub(crate) cc11_gain_smooth: [f32; NUM_CHANNELS],
+    pub(crate) synth_gain: f32,
     pub(crate) active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) rabit_active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) audition_notes: [bool; 128],
@@ -965,7 +969,7 @@ impl AudioThreadDsp {
     pub(crate) fn rebuild_audition_synth(&mut self) {
         self.audition_notes.fill(false);
         if let Some(sf2) = self.audition_sf2.as_ref() {
-            let mut synth = make_synth(sf2, self.sample_rate);
+            let mut synth = make_synth(sf2, self.sample_rate, self.synth_gain);
             let _ = synth.process_midi_message(0, 0xB0, 7, 127);
             let _ = synth.process_midi_message(0, 0xB0, 11, 127);
             let _ = synth.set_drum_channel(0, self.audition_bank == 128);
@@ -995,6 +999,9 @@ impl AudioThreadDsp {
                 &self.bank_msb,
                 &self.bank_lsb,
                 &self.program,
+                &self.cc7_val,
+                &self.cc11_val,
+                self.synth_gain,
                 shared_audio,
                 self.sample_rate,
             );
@@ -1024,11 +1031,10 @@ impl AudioThreadDsp {
             self.cc7_val[ch] = saved.cc7_val[ch];
             self.cc11_val[ch] = saved.cc11_val[ch];
 
-            let target_cc7 = (self.cc7_val[ch] as f32 / 127.0).powi(2);
-            let target_cc11 = (self.cc11_val[ch] as f32 / 127.0).powi(2);
-            // Never snap gain upward onto lingering voices/tails
-            self.cc7_gain_smooth[ch] = self.cc7_gain_smooth[ch].min(target_cc7);
-            self.cc11_gain_smooth[ch] = self.cc11_gain_smooth[ch].min(target_cc11);
+            if let Some(synth) = self.synths[ch].as_mut() {
+                let _ = synth.process_midi_message(ch as u8, 0xB0, 7, self.cc7_val[ch] & 0x7F);
+                let _ = synth.process_midi_message(ch as u8, 0xB0, 11, self.cc11_val[ch] & 0x7F);
+            }
 
             if self.locked_preset[ch].is_none() {
                 let bank = resolve_midi_bank(ch, self.bank_msb[ch], self.bank_lsb[ch]);
@@ -1132,7 +1138,6 @@ impl AudioThreadDsp {
                         val
                     ));
                 }
-                return;
             } else if mapped_cc == 11 {
                 self.cc11_val[ch] = val;
                 if shared_audio.debug.is_enabled() {
@@ -1143,7 +1148,6 @@ impl AudioThreadDsp {
                         val
                     ));
                 }
-                return;
             } else if mapped_cc == 0 {
                 self.bank_msb[ch] = val;
                 if self.locked_preset[ch].is_some() {
@@ -1174,6 +1178,9 @@ impl AudioThreadDsp {
                         bp[ch] = (bank, self.program[ch]);
                     }
                 }
+            } else if mapped_cc == 121 {
+                self.cc7_val[ch] = 100;
+                self.cc11_val[ch] = 127;
             } else if mapped_cc == 120 || mapped_cc == 123 {
                 self.active_notes[ch].fill(false);
                 self.rabit_active_notes[ch].fill(false);
@@ -1182,10 +1189,6 @@ impl AudioThreadDsp {
 
             if let Some(synth) = self.synths[ch].as_mut() {
                 let _ = synth.process_midi_message(ch as u8, 0xB0, mapped_cc, val);
-                if mapped_cc == 121 {
-                    let _ = synth.process_midi_message(ch as u8, 0xB0, 7, 127);
-                    let _ = synth.process_midi_message(ch as u8, 0xB0, 11, 127);
-                }
             }
         } else if status_hi == 0xC0 {
             let prog = data1 & 0x7F;
@@ -1350,8 +1353,12 @@ impl AudioThreadDsp {
             .load(Ordering::Relaxed);
         if bypass_remap {
             for ch in 0..NUM_CHANNELS {
-                self.cc7_val[ch] = 127;
+                self.cc7_val[ch] = 100;
                 self.cc11_val[ch] = 127;
+                if let Some(synth) = self.synths[ch].as_mut() {
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 7, 100);
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, 11, 127);
+                }
             }
         }
 
@@ -1412,19 +1419,20 @@ impl AudioThreadDsp {
                         if mapped_cc == 7 && !seen_cc7[ch] {
                             self.cc7_val[ch] = val;
                             seen_cc7[ch] = true;
+                            if let Some(synth) = self.synths[ch].as_mut() {
+                                let _ = synth.process_midi_message(ch as u8, 0xB0, 7, val);
+                            }
                         } else if mapped_cc == 11 && !seen_cc11[ch] {
                             self.cc11_val[ch] = val;
                             seen_cc11[ch] = true;
+                            if let Some(synth) = self.synths[ch].as_mut() {
+                                let _ = synth.process_midi_message(ch as u8, 0xB0, 11, val);
+                            }
                         }
                     }
                 }
             }
             peek += 1;
-        }
-
-        for ch in 0..NUM_CHANNELS {
-            self.cc7_gain_smooth[ch] = (self.cc7_val[ch] as f32 / 127.0).powi(2);
-            self.cc11_gain_smooth[ch] = (self.cc11_val[ch] as f32 / 127.0).powi(2);
         }
 
         self.midi_event_cursor = cursor;
@@ -1478,11 +1486,36 @@ impl AudioThreadDsp {
                             &self.bank_msb,
                             &self.bank_lsb,
                             &self.program,
+                            &self.cc7_val,
+                            &self.cc11_val,
+                            self.synth_gain,
                             shared_audio,
                             sr_hz,
                         );
                     }
                 }
+            }
+            AudioCmd::ClearGlobalSf2 => {
+                self.global_sf2 = None;
+                for ch in 0..NUM_CHANNELS {
+                    if self.custom_sf2[ch].is_none() {
+                        self.active_notes[ch].fill(false);
+                        self.synths[ch] = None;
+                        if let Ok(mut names) = shared_audio.preset_names.try_lock() {
+                            names[ch] = if ch == 9 {
+                                "STANDARD".to_string()
+                            } else {
+                                "Piano 1".to_string()
+                            };
+                        }
+                        if let Ok(mut bp) = shared_audio.channel_bank_patch.try_lock() {
+                            bp[ch] = if ch == 9 { (128, 0) } else { (0, 0) };
+                        }
+                    }
+                }
+                self.audition_sf2 = None;
+                self.audition_synth = None;
+                shared_audio.active_polyphony.store(0, Ordering::Relaxed);
             }
             AudioCmd::LoadChannelSf2 { ch, sf2 } => {
                 if ch < NUM_CHANNELS {
@@ -1497,6 +1530,9 @@ impl AudioThreadDsp {
                         &self.bank_msb,
                         &self.bank_lsb,
                         &self.program,
+                        &self.cc7_val,
+                        &self.cc11_val,
+                        self.synth_gain,
                         shared_audio,
                         sr_hz,
                     );
@@ -1515,6 +1551,9 @@ impl AudioThreadDsp {
                         &self.bank_msb,
                         &self.bank_lsb,
                         &self.program,
+                        &self.cc7_val,
+                        &self.cc11_val,
+                        self.synth_gain,
                         shared_audio,
                         sr_hz,
                     );
@@ -1729,8 +1768,6 @@ impl AudioThreadDsp {
                 for ch in 0..NUM_CHANNELS {
                     self.cc7_val[ch] = 100;
                     self.cc11_val[ch] = 127;
-                    self.cc7_gain_smooth[ch] = (100.0_f32 / 127.0).powi(2);
-                    self.cc11_gain_smooth[ch] = 1.0;
                 }
                 if let Some(backup) = self.live_channel_state_backup.as_mut() {
                     backup.cc7_val = [100; NUM_CHANNELS];
@@ -1935,6 +1972,21 @@ impl AudioThreadDsp {
                     let _ = self.midi_out_tx.send(MidiOutCmd::Close);
                 }
             }
+            AudioCmd::SetSynthGain(gain) => {
+                let g = gain.clamp(0.05, 2.0);
+                self.synth_gain = g;
+                shared_audio
+                    .synth_gain_bits
+                    .store(f32_to_bits(g), Ordering::Relaxed);
+                for ch in 0..NUM_CHANNELS {
+                    if let Some(synth) = self.synths[ch].as_mut() {
+                        synth.set_gain(g);
+                    }
+                }
+                if let Some(synth) = self.audition_synth.as_mut() {
+                    synth.set_gain(g);
+                }
+            }
         }
     }
 
@@ -2067,7 +2119,10 @@ impl AudioThreadDsp {
             .iter()
             .any(|c| c.emphasis.load(Ordering::Relaxed));
         let soft_lim = shared_audio.soft_limiter_mode.load(Ordering::Relaxed);
+        let inv_frames = 1.0 / (frames.max(1) as f32);
         let mut total_voices: u32 = 0;
+        let mut any_ch_clip_l = false;
+        let mut any_ch_clip_r = false;
 
         for ch in 0..NUM_CHANNELS {
             let c_atom = &shared_audio.channels[ch];
@@ -2083,11 +2138,7 @@ impl AudioThreadDsp {
                 && self.channel_vsts[ch].is_empty()
                 && !debug_watching
             {
-                let target_cc7 = (self.cc7_val[ch] as f32 / 127.0).powi(2);
-                let target_cc11 = (self.cc11_val[ch] as f32 / 127.0).powi(2);
-                self.cc7_gain_smooth[ch] = target_cc7;
-                self.cc11_gain_smooth[ch] = target_cc11;
-                c_atom.update_peaks(0.0, 0.0, 0.0, 0.0);
+                c_atom.update_peaks(0.0, 0.0, 0.0, 0.0, false, false);
                 continue;
             }
 
@@ -2129,20 +2180,14 @@ impl AudioThreadDsp {
                 }
             }
 
-            let target_cc7 = (self.cc7_val[ch] as f32 / 127.0).powi(2);
-            let target_cc11 = (self.cc11_val[ch] as f32 / 127.0).powi(2);
-            let mut inst_peak_l = 0.0_f32;
-            let mut inst_peak_r = 0.0_f32;
-
+            let mut inst_sq_l = 0.0_f32;
+            let mut inst_sq_r = 0.0_f32;
             for i in 0..frames {
-                self.cc7_gain_smooth[ch] += (target_cc7 - self.cc7_gain_smooth[ch]) * 0.008;
-                self.cc11_gain_smooth[ch] += (target_cc11 - self.cc11_gain_smooth[ch]) * 0.008;
-                let g = self.cc7_gain_smooth[ch] * self.cc11_gain_smooth[ch];
-                self.ch_l[i] *= g;
-                self.ch_r[i] *= g;
-                inst_peak_l = inst_peak_l.max(self.ch_l[i].abs());
-                inst_peak_r = inst_peak_r.max(self.ch_r[i].abs());
+                inst_sq_l += self.ch_l[i] * self.ch_l[i];
+                inst_sq_r += self.ch_r[i] * self.ch_r[i];
             }
+            let inst_rms_l = (inst_sq_l * inv_frames).sqrt();
+            let inst_rms_r = (inst_sq_r * inv_frames).sqrt();
 
             if c_atom.fx_enabled.load(Ordering::Relaxed) {
                 for slot in &mut self.channel_vsts[ch] {
@@ -2191,12 +2236,18 @@ impl AudioThreadDsp {
             let pan_r = angle.sin() * std::f32::consts::SQRT_2;
             let ch_lim = c_atom.limiter.load(Ordering::Relaxed);
 
-            let mut out_peak_l = 0.0_f32;
-            let mut out_peak_r = 0.0_f32;
+            let mut out_sq_l = 0.0_f32;
+            let mut out_sq_r = 0.0_f32;
+            let mut pre_lim_peak_l = 0.0_f32;
+            let mut pre_lim_peak_r = 0.0_f32;
 
             for i in 0..frames {
                 let mut sl = self.ch_l[i] * gain_l * pan_l * emphasis_scale;
                 let mut sr = self.ch_r[i] * gain_r * pan_r * emphasis_scale;
+                pre_lim_peak_l = pre_lim_peak_l.max(sl.abs());
+                pre_lim_peak_r = pre_lim_peak_r.max(sr.abs());
+                out_sq_l += sl * sl;
+                out_sq_r += sr * sr;
                 if ch_lim {
                     if soft_lim {
                         sl = sl.tanh();
@@ -2206,15 +2257,28 @@ impl AudioThreadDsp {
                         sr = sr.clamp(-0.99, 0.99);
                     }
                 }
-                out_peak_l = out_peak_l.max(sl.abs());
-                out_peak_r = out_peak_r.max(sr.abs());
                 if !is_muted {
                     self.mix_l[i] += sl;
                     self.mix_r[i] += sr;
                 }
             }
 
-            c_atom.update_peaks(inst_peak_l, inst_peak_r, out_peak_l, out_peak_r);
+            let out_rms_l = (out_sq_l * inv_frames).sqrt();
+            let out_rms_r = (out_sq_r * inv_frames).sqrt();
+            let ch_clip_l = pre_lim_peak_l > 1.0;
+            let ch_clip_r = pre_lim_peak_r > 1.0;
+            if !is_muted {
+                any_ch_clip_l |= ch_clip_l;
+                any_ch_clip_r |= ch_clip_r;
+            }
+            c_atom.update_peaks(
+                inst_rms_l,
+                inst_rms_r,
+                out_rms_l,
+                out_rms_r,
+                ch_clip_l,
+                ch_clip_r,
+            );
         }
 
         if let Some(synth) = self.audition_synth.as_mut() {
@@ -2234,12 +2298,14 @@ impl AudioThreadDsp {
             .active_polyphony
             .store(total_voices, Ordering::Relaxed);
 
-        let mut m_inst_l = 0.0_f32;
-        let mut m_inst_r = 0.0_f32;
+        let mut m_inst_sq_l = 0.0_f32;
+        let mut m_inst_sq_r = 0.0_f32;
         for i in 0..frames {
-            m_inst_l = m_inst_l.max(self.mix_l[i].abs());
-            m_inst_r = m_inst_r.max(self.mix_r[i].abs());
+            m_inst_sq_l += self.mix_l[i] * self.mix_l[i];
+            m_inst_sq_r += self.mix_r[i] * self.mix_r[i];
         }
+        let m_inst_rms_l = (m_inst_sq_l * inv_frames).sqrt();
+        let m_inst_rms_r = (m_inst_sq_r * inv_frames).sqrt();
 
         for slot in &mut self.master_vsts {
             slot.process(&mut self.mix_l[..frames], &mut self.mix_r[..frames]);
@@ -2255,8 +2321,10 @@ impl AudioThreadDsp {
         let m_pan_r = m_angle.sin() * std::f32::consts::SQRT_2;
         let m_lim = m_atom.limiter.load(Ordering::Relaxed);
 
-        let mut m_out_l = 0.0_f32;
-        let mut m_out_r = 0.0_f32;
+        let mut m_out_sq_l = 0.0_f32;
+        let mut m_out_sq_r = 0.0_f32;
+        let mut m_pre_lim_peak_l = 0.0_f32;
+        let mut m_pre_lim_peak_r = 0.0_f32;
 
         for i in 0..frames {
             let fade_gain = if self.stream_fade_in_rem > 0 && self.stream_fade_in_total > 0 {
@@ -2268,6 +2336,12 @@ impl AudioThreadDsp {
             };
             let mut sl = self.mix_l[i] * m_gain_l * m_pan_l * fade_gain;
             let mut sr = self.mix_r[i] * m_gain_r * m_pan_r * fade_gain;
+            if !m_muted {
+                m_pre_lim_peak_l = m_pre_lim_peak_l.max(sl.abs());
+                m_pre_lim_peak_r = m_pre_lim_peak_r.max(sr.abs());
+                m_out_sq_l += sl * sl;
+                m_out_sq_r += sr * sr;
+            }
             if m_lim {
                 if soft_lim {
                     sl = sl.tanh();
@@ -2281,8 +2355,6 @@ impl AudioThreadDsp {
                 sl = 0.0;
                 sr = 0.0;
             }
-            m_out_l = m_out_l.max(sl.abs());
-            m_out_r = m_out_r.max(sr.abs());
 
             if let Some(writer) = self.wav_writer.as_mut() {
                 let il = (sl.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
@@ -2306,7 +2378,18 @@ impl AudioThreadDsp {
             self.rec_sample_cursor = self.rec_sample_cursor.saturating_add(frames as u64);
         }
 
-        m_atom.update_peaks(m_inst_l, m_inst_r, m_out_l, m_out_r);
+        let m_out_rms_l = (m_out_sq_l * inv_frames).sqrt();
+        let m_out_rms_r = (m_out_sq_r * inv_frames).sqrt();
+        let m_clip_l = m_pre_lim_peak_l > 1.0 || any_ch_clip_l;
+        let m_clip_r = m_pre_lim_peak_r > 1.0 || any_ch_clip_r;
+        m_atom.update_peaks(
+            m_inst_rms_l,
+            m_inst_rms_r,
+            m_out_rms_l,
+            m_out_rms_r,
+            m_clip_l,
+            m_clip_r,
+        );
     }
 
     pub(crate) fn process_audio_block_converted<T: cpal::SizedSample + cpal::FromSample<f32>>(
