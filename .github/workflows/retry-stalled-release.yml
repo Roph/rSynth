@@ -1,0 +1,143 @@
+name: Retry Stalled Release Jobs
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  schedule:
+    # Catches subsequent timeouts because GITHUB_TOKEN-triggered reruns do not
+    # fire another workflow_run event.
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-stalled-release
+  cancel-in-progress: false
+
+jobs:
+  check-and-retry:
+    name: Retry runner-timeout jobs
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # 1 initial attempt + up to 5 auto-retries = 6 total attempts.
+      MAX_ATTEMPTS: "6"
+      LOOKBACK_HOURS: "24"
+    steps:
+      - name: Inspect recent failed Release runs
+        run: |
+          set -euo pipefail
+
+          cutoff_epoch=$(( $(date -u +%s) - LOOKBACK_HOURS * 3600 ))
+
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            run_ids="${{ github.event.workflow_run.id }}"
+          else
+            # Match the filename of the Release workflow in .github/workflows/
+            run_ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=completed&per_page=5" \
+              --jq '.workflow_runs[] | select(.conclusion != "success") | .id')
+          fi
+
+          if [ -z "${run_ids}" ]; then
+            echo "No failed Release runs to inspect."
+            exit 0
+          fi
+
+          for run_id in $run_ids; do
+            run_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")
+            status=$(jq -r '.status' <<<"$run_json")
+            conclusion=$(jq -r '.conclusion // ""' <<<"$run_json")
+            attempt=$(jq -r '.run_attempt // 1' <<<"$run_json")
+            created_at=$(jq -r '.created_at' <<<"$run_json")
+            created_epoch=$(date -u -d "$created_at" +%s)
+
+            echo "Checking run #${run_id}: status=${status}, conclusion=${conclusion}, attempt=${attempt}/${MAX_ATTEMPTS}"
+
+            if [ "$status" != "completed" ] || [ "$conclusion" = "success" ]; then
+              continue
+            fi
+
+            if [ "$created_epoch" -lt "$cutoff_epoch" ]; then
+              echo "  Skipping: older than ${LOOKBACK_HOURS}h."
+              continue
+            fi
+
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "  Skipping: reached max attempt limit (${MAX_ATTEMPTS})."
+              continue
+            fi
+
+            jobs_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?filter=latest&per_page=50")
+            bad_jobs=$(jq -c '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")' <<<"$jobs_json")
+
+            if [ -z "$bad_jobs" ]; then
+              echo "  Skipping: no failed/cancelled/timed-out jobs found."
+              continue
+            fi
+
+            has_real_failure=false
+            has_stalled_job=false
+
+            while IFS= read -r job; do
+              job_id=$(jq -r '.id' <<<"$job")
+              job_name=$(jq -r '.name' <<<"$job")
+              job_conclusion=$(jq -r '.conclusion' <<<"$job")
+              runner_id=$(jq -r '.runner_id // "null"' <<<"$job")
+              step_count=$(jq -r '.steps | length' <<<"$job")
+              failed_steps=$(jq -r '[.steps[] | select(.conclusion == "failure") | .name] | join(", ")' <<<"$job")
+
+              echo "  Job '${job_name}' (id=${job_id}): conclusion=${job_conclusion}, runner_id=${runner_id}, steps=${step_count}"
+
+              # Any actual step failure (e.g., cargo compile error) aborts auto-retry.
+              if [ -n "$failed_steps" ]; then
+                echo "    -> Real step failure detected (${failed_steps}). Will NOT auto-retry."
+                has_real_failure=true
+                break
+              fi
+
+              if [ "$job_conclusion" = "timed_out" ]; then
+                echo "    -> Job timed out."
+                has_stalled_job=true
+                continue
+              fi
+
+              annotations=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${job_id}/annotations" \
+                --jq '[.[].message] | join(" | ")' 2>/dev/null || echo "")
+              annotations_lc=$(tr '[:upper:]' '[:lower:]' <<<"$annotations")
+
+              if [ "$runner_id" = "null" ] || [ "$step_count" -eq 0 ]; then
+                if [ "$job_conclusion" = "failure" ]; then
+                  echo "    -> Job failed before a runner started it (queue timeout)."
+                  has_stalled_job=true
+                elif grep -qE 'waiting for a runner|not started|timed out|lost communication|no runner|capacity|shutting down' <<<"$annotations_lc"; then
+                  echo "    -> Job cancelled due to runner acquisition issue."
+                  has_stalled_job=true
+                else
+                  echo "    -> Job appears manually cancelled (no runner-timeout annotation). Will NOT auto-retry."
+                  has_real_failure=true
+                  break
+                fi
+              elif grep -qE 'timed out|exceeded the maximum execution time|lost communication|shutting down|received shutdown signal' <<<"$annotations_lc"; then
+                echo "    -> Job stalled/timed out while running."
+                has_stalled_job=true
+              else
+                echo "    -> Non-timeout cancellation/failure (${annotations:-no annotations}). Will NOT auto-retry."
+                has_real_failure=true
+                break
+              fi
+            done <<<"$bad_jobs"
+
+            if [ "$has_real_failure" = "true" ]; then
+              echo "  Not retrying run #${run_id}."
+              continue
+            fi
+
+            if [ "$has_stalled_job" = "true" ]; then
+              echo "  Triggering rerun-failed-jobs for run #${run_id} (attempt $((attempt + 1))/${MAX_ATTEMPTS})..."
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/rerun-failed-jobs"
+            fi
+          done

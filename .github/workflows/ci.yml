@@ -5,9 +5,6 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-  workflow_run:
-    workflows: ["Release"]
-    types: [completed]
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,7 +12,7 @@ env:
 jobs:
   prepare-release:
     name: Prepare GitHub Release
-    if: github.event_name != 'workflow_run' && startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -32,7 +29,7 @@ jobs:
   build-test:
     name: ${{ matrix.name }}
     needs: prepare-release
-    if: github.event_name != 'workflow_run' && !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    if: ${{ !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -176,92 +173,14 @@ jobs:
 
       - name: Upload Asset to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: dist/*
-          fail_on_unmatched_files: true
-
-  retry-stalled:
-    name: Auto-Retry Stalled Builds
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.event != 'workflow_run' &&
-      github.event.workflow_run.conclusion != 'success' &&
-      github.event.workflow_run.run_attempt < 6
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Check for Stalled / Timed-Out Jobs and Retry
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          echo "Inspecting workflow run #${RUN_ID} (attempt ${RUN_ATTEMPT}/6)..."
-
-          JOBS_JSON=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100")
-
-          SHOULD_RETRY=$(echo "$JOBS_JSON" | python3 -c '
-          import json, os, subprocess, sys
-
-          data = json.load(sys.stdin)
-          repo = os.environ["REPO"]
-          jobs = data.get("jobs", [])
-          retry = False
-
-          for job in jobs:
-              name = job.get("name", "")
-              conclusion = job.get("conclusion", "")
-              steps = job.get("steps") or []
-              if conclusion in ("success", "skipped", None):
-                  continue
-
-              print(f"Non-success job: {name} | conclusion={conclusion} | steps={len(steps)}", file=sys.stderr)
-
-              # Direct timeout/cancellation or runner never started the job
-              if conclusion in ("timed_out", "cancelled") or len(steps) == 0:
-                  print(f"  -> Matched stall/timeout condition for {name}", file=sys.stderr)
-                  retry = True
-                  break
-
-              # Inspect job annotations for runner acquisition / timeout messages
-              job_id = job.get("id")
-              if job_id:
-                  try:
-                      out = subprocess.check_output(
-                          ["gh", "api", f"repos/{repo}/check-runs/{job_id}/annotations"],
-                          text=True,
-                      )
-                      ann = json.loads(out)
-                      for item in ann:
-                          msg = (item.get("message") or "").lower()
-                          if any(k in msg for k in (
-                              "timed out",
-                              "exceeded the maximum execution time",
-                              "not acquired by runner",
-                              "lost communication with the server",
-                              "runner has received a shutdown signal",
-                          )):
-                              print(f"  -> Matched annotation on {name}: {msg}", file=sys.stderr)
-                              retry = True
-                              break
-                  except Exception as e:
-                      print(f"  -> Could not inspect annotations for {name}: {e}", file=sys.stderr)
-              if retry:
-                  break
-
-          print("true" if retry else "false")
-          ')
-
-          if [ "$SHOULD_RETRY" = "true" ]; then
-            echo "Stalled/timed-out build detected. Triggering rerun-failed-jobs (next attempt: $((RUN_ATTEMPT + 1))/6)..."
-            gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
-          else
-            echo "No stalled or timed-out jobs detected; skipping auto-retry."
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release asset found in dist/."
+            exit 1
           fi
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
