@@ -596,8 +596,21 @@ impl RophSynthApp {
         Some(sf)
     }
 
+    fn log_sf_diagnostics_if_debug(&self, label: &str, sf: &SoundFont) {
+        if !self.shared.debug.is_enabled() {
+            return;
+        }
+        self.shared
+            .debug
+            .log(&format!("[SF2 DEBUG] Loaded {}", label));
+        for line in sf.stereo_diagnostics(57) {
+            self.shared.debug.log(&line);
+        }
+    }
+
     pub(crate) fn load_global_sf2_from_path(&mut self, path: PathBuf) {
         if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
+            self.log_sf_diagnostics_if_debug(&path.display().to_string(), &arc_sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
                 sf2: Arc::clone(&arc_sf2),
@@ -623,6 +636,7 @@ impl RophSynthApp {
 
     pub(crate) fn load_embedded_generaluser_global(&mut self) {
         if let Some(arc_sf2) = self.get_or_load_embedded_sf() {
+            self.log_sf_diagnostics_if_debug(EMBEDDED_GENERALUSER_DISPLAY_NAME, &arc_sf2);
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let sentinel = PathBuf::from(EMBEDDED_GENERALUSER_ID);
             let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
@@ -662,6 +676,10 @@ impl RophSynthApp {
 
     pub(crate) fn load_channel_custom_sf2(&mut self, ch: usize, path: PathBuf) {
         if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
+            self.log_sf_diagnostics_if_debug(
+                &format!("Ch {} custom {}", ch + 1, path.display()),
+                &arc_sf2,
+            );
             let cat = Sf2Catalog::from_soundfont(&arc_sf2);
             let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
                 ch,

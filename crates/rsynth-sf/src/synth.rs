@@ -183,7 +183,7 @@ pub struct Synth {
 /// One candidate voice start collected from preset and instrument zones.
 /// Copyable so `note_on` can iterate the scratch buffer by index while
 /// mutably borrowing the voice pool.
-pub(crate) type NoteStart = ([f32; gen::GEN_COUNT], ModList, u16);
+pub(crate) type NoteStart = ([f32; gen::GEN_COUNT], ModList, u16, bool);
 
 const MAX_BLOCK_FRAMES: usize = 4096;
 
@@ -548,7 +548,7 @@ impl Synth {
         let voices = &mut self.voices;
         let starts = &self.starts_scratch;
         let mut started = 0;
-        for &(nominal, mods, exclusive) in starts {
+        for &(nominal, mods, exclusive, disable_linked_right) in starts {
             if exclusive != 0 {
                 for voice in voices.iter_mut() {
                     if voice.is_active()
@@ -574,6 +574,7 @@ impl Synth {
                 mods,
                 font,
                 sample_rate,
+                disable_linked_right,
             );
             if ok {
                 voices[slot].note_id = note_id;
@@ -1276,29 +1277,60 @@ fn collect_starts(
             {
                 continue;
             }
-            // Skip right-channel zones when a matching linked left-channel zone
-            // in the same instrument already renders both channels in one voice
-            // via `linked_right()`, preventing duplicate voices & doubled R gain.
-            let skip_as_linked_right = font
-                .sample_header(usize::from(inst_zone.sample_id))
-                .is_some_and(|rh| {
-                    rh.sample_type & 2 != 0
-                        && rh.sample_type & 0x8000 == 0
-                        && rh.sample_rate > 0
-                        && instrument.zones.iter().any(|lz| {
-                            if !contains(lz.key_lo, lz.key_hi, key)
-                                || !contains(lz.vel_lo, lz.vel_hi, velocity)
-                            {
-                                return false;
-                            }
-                            font.sample_header(usize::from(lz.sample_id)).is_some_and(|lh| {
+            // Collapse a linked L/R zone pair into a single stereo voice only when
+            // both headers and zone parameters match. When they differ (e.g.
+            // mismatched sample_rate, original_pitch, tuning, offsets, or pan),
+            // render Left and Right as separate independent voices so neither side
+            // inherits the wrong pitch, rate, or offsets.
+            let mut skip_as_linked_right = false;
+            let mut disable_linked_right = false;
+            if let Some(hdr) = font.sample_header(usize::from(inst_zone.sample_id)) {
+                if hdr.sample_type & 2 != 0 && hdr.sample_type & 0x8000 == 0 && hdr.sample_rate > 0
+                {
+                    let matched_left = instrument.zones.iter().find(|lz| {
+                        if !contains(lz.key_lo, lz.key_hi, key)
+                            || !contains(lz.vel_lo, lz.vel_hi, velocity)
+                        {
+                            return false;
+                        }
+                        font.sample_header(usize::from(lz.sample_id))
+                            .is_some_and(|lh| {
                                 lh.sample_type & 4 != 0
                                     && lh.sample_type & 0x8000 == 0
                                     && lh.sample_rate > 0
                                     && lh.sample_link == inst_zone.sample_id
                             })
-                        })
-                });
+                    });
+                    if let Some(lz) = matched_left {
+                        if let Some(lh) = font.sample_header(usize::from(lz.sample_id)) {
+                            if stereo_pair_compatible(lh, hdr, lz, inst_zone) {
+                                skip_as_linked_right = true;
+                            }
+                        }
+                    }
+                } else if hdr.sample_type & 4 != 0
+                    && hdr.sample_type & 0x8000 == 0
+                    && hdr.sample_rate > 0
+                {
+                    let linked_id = hdr.sample_link;
+                    let matched_right = instrument.zones.iter().find(|rz| {
+                        rz.sample_id == linked_id
+                            && contains(rz.key_lo, rz.key_hi, key)
+                            && contains(rz.vel_lo, rz.vel_hi, velocity)
+                    });
+                    if let Some(rz) = matched_right {
+                        if let Some(rh) = font.sample_header(usize::from(rz.sample_id)) {
+                            if rh.sample_type & 2 != 0
+                                && rh.sample_type & 0x8000 == 0
+                                && rh.sample_rate > 0
+                                && !stereo_pair_compatible(hdr, rh, inst_zone, rz)
+                            {
+                                disable_linked_right = true;
+                            }
+                        }
+                    }
+                }
+            }
             if skip_as_linked_right {
                 continue;
             }
@@ -1320,9 +1352,64 @@ fn collect_starts(
                 mods.add(*modulator);
             }
             let exclusive = nominal[gen::EXCLUSIVE_CLASS].max(0.0) as u16;
-            out.push((nominal, mods, exclusive));
+            out.push((nominal, mods, exclusive, disable_linked_right));
         }
     }
+}
+
+fn stereo_pair_compatible(
+    lh: &sf2::SampleHeader,
+    rh: &sf2::SampleHeader,
+    lz: &sf2::InstZone,
+    rz: &sf2::InstZone,
+) -> bool {
+    if lh.sample_rate != rh.sample_rate
+        || lh.original_pitch != rh.original_pitch
+        || lh.pitch_correction != rh.pitch_correction
+    {
+        return false;
+    }
+    let mut lv = gen::defaults();
+    for &(op, amount) in &lz.gens {
+        gen::apply_absolute(&mut lv, op, amount);
+    }
+    let mut rv = gen::defaults();
+    for &(op, amount) in &rz.gens {
+        gen::apply_absolute(&mut rv, op, amount);
+    }
+    const SAME_OPS: &[usize] = &[
+        gen::START_ADDR_OFFSET,
+        gen::END_ADDR_OFFSET,
+        gen::START_LOOP_ADDR_OFFSET,
+        gen::END_LOOP_ADDR_OFFSET,
+        gen::START_ADDR_COARSE,
+        gen::END_ADDR_COARSE,
+        gen::START_LOOP_ADDR_COARSE,
+        gen::END_LOOP_ADDR_COARSE,
+        gen::COARSE_TUNE,
+        gen::FINE_TUNE,
+        gen::SCALE_TUNE,
+        gen::OVERRIDE_ROOT_KEY,
+        gen::SAMPLE_MODES,
+        gen::ATTENUATION,
+        gen::EXCLUSIVE_CLASS,
+        gen::FILTER_FC,
+        gen::FILTER_Q,
+        gen::VOL_ENV_DELAY,
+        gen::VOL_ENV_ATTACK,
+        gen::VOL_ENV_HOLD,
+        gen::VOL_ENV_DECAY,
+        gen::VOL_ENV_SUSTAIN,
+        gen::VOL_ENV_RELEASE,
+    ];
+    for &op in SAME_OPS {
+        if (lv[op] - rv[op]).abs() > 1.0e-3 {
+            return false;
+        }
+    }
+    let lp = lv[gen::PAN];
+    let rp = rv[gen::PAN];
+    (lp <= -450.0 && rp >= 450.0) || (lp - rp).abs() <= 1.0
 }
 
 fn find_slot(voices: &[Voice], current_note_id: u32) -> usize {

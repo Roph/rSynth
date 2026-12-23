@@ -265,6 +265,163 @@ impl SoundFont {
         out
     }
 
+    /// Diagnostic dump of stereo sample links, mismatched headers, and zones
+    /// matching `focus_key` (for rSynth's `debug: true` log output).
+    pub fn stereo_diagnostics(&self, focus_key: u8) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut n_mono = 0usize;
+        let mut n_right = 0usize;
+        let mut n_left = 0usize;
+        let mut n_rom = 0usize;
+        for h in &self.headers {
+            if h.sample_type & 0x8000 != 0 {
+                n_rom += 1;
+            } else if h.sample_type & 4 != 0 {
+                n_left += 1;
+            } else if h.sample_type & 2 != 0 {
+                n_right += 1;
+            } else if h.sample_type & 1 != 0 {
+                n_mono += 1;
+            }
+        }
+        lines.push(format!(
+            "[SF2 DEBUG] \"{}\": presets={}, instruments={}, headers={} (mono={}, left={}, right={}, rom={}), pcm_samples={}, sm24={}",
+            self.name,
+            self.presets.len(),
+            self.instruments.len(),
+            self.headers.len(),
+            n_mono,
+            n_left,
+            n_right,
+            n_rom,
+            self.samples.len(),
+            self.sm24.is_some()
+        ));
+
+        let mut anomalies = 0usize;
+        for (li, lh) in self.headers.iter().enumerate() {
+            if lh.sample_type & 4 == 0 || lh.sample_type & 0x8000 != 0 {
+                continue;
+            }
+            let ri = usize::from(lh.sample_link);
+            let Some(rh) = self.headers.get(ri) else {
+                if anomalies < 40 {
+                    lines.push(format!(
+                        "[SF2 DEBUG] ANOMALY L#{li}: link #{ri} out of range (sr={}, root={}, corr={:+})",
+                        lh.sample_rate, lh.original_pitch, lh.pitch_correction
+                    ));
+                }
+                anomalies += 1;
+                continue;
+            };
+            let bad_type = rh.sample_type & 2 == 0 || rh.sample_type & 0x8000 != 0;
+            let diff_sr = lh.sample_rate != rh.sample_rate;
+            let diff_root = lh.original_pitch != rh.original_pitch;
+            let diff_corr = lh.pitch_correction != rh.pitch_correction;
+            let diff_backlink = usize::from(rh.sample_link) != li;
+            if bad_type || diff_sr || diff_root || diff_corr || diff_backlink {
+                if anomalies < 40 {
+                    lines.push(format!(
+                        "[SF2 DEBUG] ANOMALY L#{li}(sr={},root={},corr={:+},len={},type={},link={}) <-> R#{ri}(sr={},root={},corr={:+},len={},type={},link={})",
+                        lh.sample_rate,
+                        lh.original_pitch,
+                        lh.pitch_correction,
+                        lh.end.saturating_sub(lh.start),
+                        lh.sample_type,
+                        lh.sample_link,
+                        rh.sample_rate,
+                        rh.original_pitch,
+                        rh.pitch_correction,
+                        rh.end.saturating_sub(rh.start),
+                        rh.sample_type,
+                        rh.sample_link,
+                    ));
+                }
+                anomalies += 1;
+            }
+        }
+        if anomalies > 40 {
+            lines.push(format!(
+                "[SF2 DEBUG] ... and {} more stereo header anomalies",
+                anomalies - 40
+            ));
+        } else if anomalies == 0 {
+            lines.push("[SF2 DEBUG] Stereo header links: 0 anomalies across all headers".to_string());
+        }
+
+        let mut zone_lines = 0usize;
+        for preset in &self.presets {
+            let is_focus_preset = (preset.bank == 0 && preset.program == 0)
+                || preset.name.to_ascii_lowercase().contains("piano")
+                || preset.name.to_ascii_lowercase().contains("grand");
+            if !is_focus_preset {
+                continue;
+            }
+            for pz in &preset.zones {
+                if !in_key_vel_range(pz.key_lo, pz.key_hi, focus_key) {
+                    continue;
+                }
+                let Some(inst) = self.instruments.get(usize::from(pz.instrument)) else {
+                    continue;
+                };
+                for iz in &inst.zones {
+                    if !in_key_vel_range(iz.key_lo, iz.key_hi, focus_key) {
+                        continue;
+                    }
+                    if zone_lines >= 60 {
+                        break;
+                    }
+                    let Some(h) = self.headers.get(usize::from(iz.sample_id)) else {
+                        continue;
+                    };
+                    let mut v = gen::defaults();
+                    for &(op, amount) in &iz.gens {
+                        gen::apply_absolute(&mut v, op, amount);
+                    }
+                    let k_lo = pz.key_lo.max(iz.key_lo);
+                    let k_hi = pz.key_hi.min(iz.key_hi);
+                    let v_lo = pz.vel_lo.max(iz.vel_lo);
+                    let v_hi = pz.vel_hi.min(iz.vel_hi);
+                    lines.push(format!(
+                        "[SF2 DEBUG] KEY{focus_key} {}:{} \"{}\" / \"{}\" k={}..{} v={}..{} sid={} type={} link={} sr={} root={} corr={:+} len={} loop={}..{} pan={} coarse={} fine={} rootOvr={} atten={} mode={} sOff={} sCrs={} eOff={} eCrs={}",
+                        preset.bank,
+                        preset.program,
+                        preset.name,
+                        inst.name,
+                        k_lo,
+                        k_hi,
+                        v_lo,
+                        v_hi,
+                        iz.sample_id,
+                        h.sample_type,
+                        h.sample_link,
+                        h.sample_rate,
+                        h.original_pitch,
+                        h.pitch_correction,
+                        h.end.saturating_sub(h.start),
+                        h.loop_start.saturating_sub(h.start),
+                        h.loop_end.saturating_sub(h.start),
+                        v[gen::PAN] as i32,
+                        v[gen::COARSE_TUNE] as i32,
+                        v[gen::FINE_TUNE] as i32,
+                        v[gen::OVERRIDE_ROOT_KEY] as i32,
+                        v[gen::ATTENUATION] as i32,
+                        v[gen::SAMPLE_MODES] as i32,
+                        v[gen::START_ADDR_OFFSET] as i32,
+                        v[gen::START_ADDR_COARSE] as i32,
+                        v[gen::END_ADDR_OFFSET] as i32,
+                        v[gen::END_ADDR_COARSE] as i32,
+                    ));
+                    zone_lines += 1;
+                }
+            }
+        }
+        if zone_lines >= 60 {
+            lines.push("[SF2 DEBUG] (zone list truncated at 60 lines)".to_string());
+        }
+        lines
+    }
+
     pub(crate) fn sample_at(&self, index: isize) -> f32 {
         if index < 0 {
             return 0.0;

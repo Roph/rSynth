@@ -341,6 +341,7 @@ pub(crate) struct Voice {
     right_loop_end: u32,
     right_looping: bool,
     right_phase: f64,
+    right_rate_ratio: f32,
     release_tc: f32,
     decay_tc: f32,
     attack_tc: f32,
@@ -402,6 +403,7 @@ impl Voice {
             right_loop_end: 0,
             right_looping: false,
             right_phase: 0.0,
+            right_rate_ratio: 1.0,
             release_tc: 0.0,
             decay_tc: 0.0,
             attack_tc: 0.0,
@@ -498,6 +500,7 @@ impl Voice {
         mods: ModList,
         soundfont: &SoundFont,
         output_rate: f32,
+        disable_linked_right: bool,
     ) -> bool {
         let vel_used = if nominal[gen::VELOCITY] >= 0.0 {
             nominal[gen::VELOCITY].clamp(0.0, 127.0) as u8
@@ -592,7 +595,12 @@ impl Voice {
             right_loop_start,
             right_loop_end,
             right_looping,
-        ) = linked_right(soundfont, header, looping, sample_len);
+            right_rate_ratio,
+        ) = if disable_linked_right {
+            (false, 0, 0.0, 0, 0, 0, false, 1.0)
+        } else {
+            linked_right(soundfont, header, root, &init, looping, sample_len)
+        };
         let decay_tc = init[VOL_ENV_DECAY] + init[KEY_TO_VOL_ENV_DECAY] * (60 - key_i) as f32;
         *self = Self {
             active: true,
@@ -625,6 +633,7 @@ impl Voice {
             right_loop_end,
             right_looping,
             right_phase,
+            right_rate_ratio,
             release_tc: init[VOL_ENV_RELEASE],
             decay_tc,
             attack_tc: init[VOL_ENV_ATTACK],
@@ -876,7 +885,8 @@ impl Voice {
                 }
             }
             if self.stereo {
-                self.right_phase += ratio as f64;
+                let right_ratio = (ratio * self.right_rate_ratio).clamp(1.0e-5, 256.0);
+                self.right_phase += right_ratio as f64;
                 if self.right_looping {
                     let span = (self.right_loop_end - self.right_loop_start) as f64;
                     if span >= 2.0 {
@@ -948,10 +958,12 @@ fn bounded_sample(font: &SoundFont, mut idx: isize, b: SampleBounds) -> f32 {
 fn linked_right(
     font: &SoundFont,
     header: &crate::sf2::SampleHeader,
+    left_root: f32,
+    init: &[f32; GEN_COUNT],
     looping: bool,
     sample_len: i64,
-) -> (bool, u32, f64, u32, u32, u32, bool) {
-    let none = (false, 0, 0.0, 0, 0, 0, false);
+) -> (bool, u32, f64, u32, u32, u32, bool, f32) {
+    let none = (false, 0, 0.0, 0, 0, 0, false, 1.0);
     if header.sample_type & 4 == 0 {
         return none;
     }
@@ -961,13 +973,49 @@ fn linked_right(
     if right.sample_type & 2 == 0 || right.sample_type & 0x8000 != 0 || right.sample_rate == 0 {
         return none;
     }
-    let start = (right.start as i64).clamp(0, sample_len);
-    let end = (right.end as i64).clamp(0, sample_len);
+    let raw_start = (right.start as i64).clamp(0, sample_len);
+    let raw_end = (right.end as i64).clamp(0, sample_len);
+    let off_start = address(
+        right.start,
+        init[START_ADDR_OFFSET],
+        init[START_ADDR_COARSE],
+        sample_len,
+    );
+    let off_end = address(
+        right.end,
+        init[END_ADDR_OFFSET],
+        init[END_ADDR_COARSE],
+        sample_len,
+    );
+    let (start, end, used_offsets) = if off_end - off_start >= 2 {
+        (off_start, off_end, true)
+    } else {
+        (raw_start, raw_end, false)
+    };
     if end - start < 2 {
         return none;
     }
-    let mut loop_start = (right.loop_start as i64).clamp(0, sample_len);
-    let mut loop_end = (right.loop_end as i64).clamp(0, sample_len);
+    let (mut loop_start, mut loop_end) = if used_offsets {
+        (
+            address(
+                right.loop_start,
+                init[START_LOOP_ADDR_OFFSET],
+                init[START_LOOP_ADDR_COARSE],
+                sample_len,
+            ),
+            address(
+                right.loop_end,
+                init[END_LOOP_ADDR_OFFSET],
+                init[END_LOOP_ADDR_COARSE],
+                sample_len,
+            ),
+        )
+    } else {
+        (
+            (right.loop_start as i64).clamp(0, sample_len),
+            (right.loop_end as i64).clamp(0, sample_len),
+        )
+    };
     let mut right_looping = looping;
     if right_looping && (loop_end - loop_start < 2 || loop_start < start || loop_end > end) {
         right_looping = false;
@@ -976,6 +1024,23 @@ fn linked_right(
         loop_start = start;
         loop_end = end;
     }
+    let right_root = if init[OVERRIDE_ROOT_KEY] >= 0.0 {
+        init[OVERRIDE_ROOT_KEY]
+    } else {
+        right.original_pitch as f32
+    };
+    let right_rate_ratio = if right.sample_rate == header.sample_rate
+        && right_root == left_root
+        && right.pitch_correction == header.pitch_correction
+    {
+        1.0_f32
+    } else {
+        let root_diff_cents = (left_root - right_root) * init[SCALE_TUNE]
+            + (f32::from(right.pitch_correction) - f32::from(header.pitch_correction));
+        (cents_to_ratio(root_diff_cents)
+            * (right.sample_rate as f32 / header.sample_rate.max(1) as f32))
+            .clamp(1.0e-4, 256.0)
+    };
     (
         true,
         start as u32,
@@ -984,6 +1049,7 @@ fn linked_right(
         loop_start as u32,
         loop_end as u32,
         right_looping,
+        right_rate_ratio,
     )
 }
 

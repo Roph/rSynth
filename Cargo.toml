@@ -3,7 +3,7 @@ members = [".", "crates/rsynth-sf"]
 
 [package]
 name = "rSynth"
-version = "2.7.0"
+version = "2.7.2"
 edition = "2021"
 
 [dependencies]
