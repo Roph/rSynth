@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 use crate::config::*;
 use crate::dsp::*;
 use crate::midi_engine::AudioCmd;
+use crate::session::ReverbPresetData;
 use crate::RophSynthApp;
 
 impl RophSynthApp {
@@ -194,6 +195,16 @@ impl RophSynthApp {
                                 if ui.button("Load Reverb...").clicked() {
                                     self.pending_file_dialog =
                                         Some(PendingFileDialog::LoadReverb { ch });
+                                }
+                                if ui
+                                    .button("Import .vfxb...")
+                                    .on_hover_text(
+                                        "Import a preset from a VSampler Reverb (.vfxb) bank file",
+                                    )
+                                    .clicked()
+                                {
+                                    self.pending_file_dialog =
+                                        Some(PendingFileDialog::LoadReverbVfxb { ch });
                                 }
 
                                 let copy_rev_btn = ui.button("Copy Reverb To...");
@@ -889,6 +900,62 @@ impl RophSynthApp {
             }
             if !open {
                 self.show_master_fx_drawer = false;
+            }
+        }
+
+        if let Some((ch, fname, presets)) = self.pending_vfxb_import.clone() {
+            let mut open = true;
+            let mut cancelled = false;
+            let mut selected_preset: Option<ReverbPresetData> = None;
+            egui::Window::new(format!("Import VSampler Reverb Preset — Ch {:02}", ch + 1))
+                .id(egui::Id::new("vfxb_import_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Choose a Freeverb ('vRps') preset from \"{}\":",
+                            fname
+                        ))
+                        .size(11.5),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (idx, (name, pr)) in presets.iter().enumerate() {
+                                let label = format!(
+                                    "{:02}. {}  (Room {:.0}% | Damp {:.0}% | Wet {:+.1} dB | Dry {:+.1} dB)",
+                                    idx + 1,
+                                    name,
+                                    pr.reverb_size * 100.0,
+                                    pr.reverb_damp * 100.0,
+                                    pr.reverb_mix,
+                                    pr.reverb_dry_db
+                                );
+                                if ui
+                                    .selectable_label(false, label)
+                                    .clicked()
+                                {
+                                    selected_preset = Some(pr.clone());
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if let Some(pr) = selected_preset {
+                self.apply_reverb_preset(ch, &pr);
+                self.pending_vfxb_import = None;
+            } else if !open || cancelled {
+                self.pending_vfxb_import = None;
             }
         }
     }

@@ -387,9 +387,18 @@ impl RophSynthApp {
                     |ui| {
                         ui.set_min_width(ch_w);
                         let has_custom_sf2 = self.channel_custom_sf2[ch].is_some();
+                        let vsti_name = self.channel_vsti_ui[ch]
+                            .as_ref()
+                            .map(|v| v.name.clone());
+                        let has_vsti = vsti_name.is_some();
+                        let display_name = vsti_name.as_deref().unwrap_or(preset_name);
                         let is_locked = self.channel_locked_preset[ch].is_some();
                         let header_resp = egui::Frame::none()
-                            .fill(Color32::from_rgb(18, 52, 64))
+                            .fill(if has_vsti {
+                                Color32::from_rgb(44, 28, 72)
+                            } else {
+                                Color32::from_rgb(18, 52, 64)
+                            })
                             .rounding(Rounding::same(2.0))
                             .inner_margin(egui::Margin::symmetric(4.0, 2.0))
                             .show(ui, |ui| {
@@ -424,7 +433,38 @@ impl RophSynthApp {
                                             .color(Color32::from_rgb(125, 225, 245)),
                                     );
 
-                                    if has_custom_sf2 {
+                                    if let Some(info) = self.channel_vsti_ui[ch].clone() {
+                                        let clicked = ui
+                                            .scope(|ui| {
+                                                ui.spacing_mut().button_padding =
+                                                    Vec2::new(3.0, 0.5);
+                                                let btn = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("VSTi")
+                                                                .size(8.0)
+                                                                .strong()
+                                                                .color(Color32::WHITE),
+                                                        )
+                                                        .fill(Color32::from_rgb(145, 100, 245))
+                                                        .stroke(Stroke::NONE)
+                                                        .rounding(Rounding::same(2.0))
+                                                        .min_size(Vec2::new(0.0, 12.0)),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Click to open {} editor",
+                                                        info.name
+                                                    ));
+                                                btn.clicked()
+                                            })
+                                            .inner;
+                                        if clicked {
+                                            self.vst_gui_manager.open_editor(info.id);
+                                        }
+                                    } else if has_custom_sf2 {
                                         egui::Frame::none()
                                             .fill(Color32::from_rgb(225, 155, 35))
                                             .rounding(Rounding::same(2.0))
@@ -456,7 +496,7 @@ impl RophSynthApp {
 
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(preset_name)
+                                            egui::RichText::new(display_name)
                                                 .size(9.5)
                                                 .color(Color32::from_rgb(165, 238, 248)),
                                         )
@@ -466,8 +506,10 @@ impl RophSynthApp {
                             })
                             .response;
 
-                        let mut hover_tip = format!("Ch {:02}: {}", ch + 1, preset_name);
-                        if let Some(p) = &self.channel_custom_sf2_path[ch] {
+                        let mut hover_tip = format!("Ch {:02}: {}", ch + 1, display_name);
+                        if let Some(info) = &self.channel_vsti_ui[ch] {
+                            hover_tip.push_str(&format!("\nVST2i Instrument: {}", info.name));
+                        } else if let Some(p) = &self.channel_custom_sf2_path[ch] {
                             hover_tip.push_str(&format!(
                                 "\nCustom SoundFont: {}",
                                 format_sf2_display_name(p)
@@ -477,14 +519,17 @@ impl RophSynthApp {
                             hover_tip
                                 .push_str(&format!("\nLocked Preset: Bank {} / Patch {}", lb, lp));
                         }
-                        hover_tip.push_str("\n(Right-click header for SoundFont options)");
+                        hover_tip.push_str("\n(Right-click header for SoundFont / VST2i options)");
 
                         let header_click = header_resp
                             .interact(Sense::click())
                             .on_hover_text(hover_tip);
 
                         header_click.context_menu(|ui| {
-                            if self.channel_custom_sf2[ch].is_some() || self.global_sf2.is_some() {
+                            if !has_vsti
+                                && (self.channel_custom_sf2[ch].is_some()
+                                    || self.global_sf2.is_some())
+                            {
                                 if ui.button("Locate Instrument in SF Tab").clicked() {
                                     self.locate_channel_instrument_in_explorer(ch);
                                     ui.close_menu();
@@ -504,6 +549,38 @@ impl RophSynthApp {
                             if has_custom_sf2 {
                                 if ui.button("Revert to Global .SF2/3").clicked() {
                                     self.revert_channel_custom_sf2(ch);
+                                    ui.close_menu();
+                                }
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .button(format!("Load VST2i for Channel {}...", ch + 1))
+                                .clicked()
+                            {
+                                self.pending_file_dialog =
+                                    Some(PendingFileDialog::LoadChannelVsti { ch });
+                                ui.close_menu();
+                            }
+
+                            if let Some(info) = self.channel_vsti_ui[ch].clone() {
+                                if ui.button("Open VST2i Editor").clicked() {
+                                    self.vst_gui_manager.open_editor(info.id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Save VST2i Preset...").clicked() {
+                                    self.pending_file_dialog =
+                                        Some(PendingFileDialog::SaveChannelVstiPreset { ch });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Load VST2i Preset...").clicked() {
+                                    self.pending_file_dialog =
+                                        Some(PendingFileDialog::LoadChannelVstiPreset { ch });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Unload VST2i (Revert to .SF2/3)").clicked() {
+                                    self.unload_channel_vsti(ch);
                                     ui.close_menu();
                                 }
                             }

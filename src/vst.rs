@@ -219,7 +219,7 @@ pub(crate) mod vst2_host {
     use vst::buffer::AudioBuffer;
     use vst::editor::Editor;
     use vst::host::{Host, PluginInstance, PluginLoader};
-    use vst::plugin::Plugin;
+    use vst::plugin::{Category, Plugin};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, BLACK_BRUSH};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -231,6 +231,35 @@ pub(crate) mod vst2_host {
         WS_SYSMENU,
     };
 
+    const MAX_VST_BLOCK: usize = 2048;
+    const MAX_VST_MIDI_EVENTS: usize = 128;
+
+    /// Matches Steinberg VST 2.4 `VstMidiEvent` (32 bytes, `#[repr(C)]`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RawVstMidiEvent {
+        event_type: i32,
+        byte_size: i32,
+        delta_frames: i32,
+        flags: i32,
+        note_length: i32,
+        note_offset: i32,
+        midi_data: [u8; 4],
+        detune: i8,
+        note_off_velocity: u8,
+        reserved1: u8,
+        reserved2: u8,
+    }
+
+    /// Matches Steinberg VST 2.4 `VstEvents` with inline pointer storage so
+    /// flushing MIDI to a VST2i never allocates on the real-time audio thread.
+    #[repr(C)]
+    struct RawVstEvents<const N: usize> {
+        num_events: i32,
+        reserved: isize,
+        events: [*mut vst::api::Event; N],
+    }
+
     pub struct SimpleVstHost;
     impl Host for SimpleVstHost {
         fn automate(&self, _index: i32, _value: f32) {}
@@ -241,9 +270,10 @@ pub(crate) mod vst2_host {
         fn get_info(&self) -> (isize, String, String) {
             (2400, "rSynth".to_string(), "rSynth".to_string())
         }
+        fn get_block_size(&self) -> isize {
+            MAX_VST_BLOCK as isize
+        }
     }
-
-    const MAX_VST_BLOCK: usize = 2048;
 
     pub struct TrackVstSlot {
         pub id: u64,
@@ -257,6 +287,7 @@ pub(crate) mod vst2_host {
         out_bufs: Vec<Vec<f32>>,
         in_ptrs: Vec<*const f32>,
         out_ptrs: Vec<*mut f32>,
+        midi_queue: Vec<RawVstMidiEvent>,
     }
 
     unsafe impl Send for TrackVstSlot {}
@@ -318,9 +349,91 @@ pub(crate) mod vst2_host {
                     out_bufs: vec![vec![0.0; MAX_VST_BLOCK]; buf_out],
                     in_ptrs: vec![std::ptr::null(); buf_in],
                     out_ptrs: vec![std::ptr::null_mut(); buf_out],
+                    midi_queue: Vec::new(),
                 },
                 editor,
             ))
+        }
+
+        pub fn load_instrument(
+            id: u64,
+            path: &Path,
+            sample_rate: f32,
+            bypassed: Arc<AtomicBool>,
+        ) -> Result<(Self, Option<Box<dyn Editor>>), String> {
+            let host = Arc::new(Mutex::new(SimpleVstHost));
+            let mut loader = PluginLoader::load(path, Arc::clone(&host))
+                .map_err(|e| format!("Failed to load VST2i DLL: {:?}", e))?;
+            let mut instance = loader
+                .instance()
+                .map_err(|e| format!("Failed to instantiate VST2i plugin: {:?}", e))?;
+
+            let info = instance.get_info();
+            let name = if info.name.trim().is_empty() {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("VST2i Instrument")
+                    .to_string()
+            } else {
+                info.name.trim().to_string()
+            };
+
+            if info.outputs <= 0 || (!matches!(info.category, Category::Synth) && info.inputs > 0) {
+                instance.suspend();
+                drop(instance);
+                return Err(format!(
+                    "'{}' does not identify as a VST2 instrument (not Category::Synth and has audio inputs).",
+                    name
+                ));
+            }
+
+            instance.init();
+            instance.set_sample_rate(sample_rate);
+            instance.set_block_size(MAX_VST_BLOCK as i64);
+            instance.resume();
+
+            let editor = instance.get_editor();
+            let num_in = info.inputs.max(0) as usize;
+            let num_out = info.outputs.max(0) as usize;
+            let buf_in = num_in.max(2);
+            let buf_out = num_out.max(2);
+
+            Ok((
+                Self {
+                    id,
+                    name,
+                    bypassed,
+                    _host: host,
+                    instance,
+                    num_in,
+                    num_out,
+                    in_bufs: vec![vec![0.0; MAX_VST_BLOCK]; buf_in],
+                    out_bufs: vec![vec![0.0; MAX_VST_BLOCK]; buf_out],
+                    in_ptrs: vec![std::ptr::null(); buf_in],
+                    out_ptrs: vec![std::ptr::null_mut(); buf_out],
+                    midi_queue: Vec::with_capacity(MAX_VST_MIDI_EVENTS),
+                },
+                editor,
+            ))
+        }
+
+        pub fn queue_midi_event(&mut self, status: u8, data1: u8, data2: u8) {
+            if self.midi_queue.len() >= MAX_VST_MIDI_EVENTS {
+                return;
+            }
+            self.midi_queue.push(RawVstMidiEvent {
+                event_type: 1, // kVstMidiType
+                byte_size: std::mem::size_of::<RawVstMidiEvent>() as i32,
+                delta_frames: 0,
+                flags: 0,
+                note_length: 0,
+                note_offset: 0,
+                midi_data: [status, data1 & 0x7F, data2 & 0x7F, 0],
+                detune: 0,
+                note_off_velocity: 0,
+                reserved1: 0,
+                reserved2: 0,
+            });
         }
 
         pub fn shutdown_and_drop(mut self) {
@@ -402,6 +515,75 @@ pub(crate) mod vst2_host {
                     } else {
                         buf[..frames].fill(0.0);
                     }
+                    self.in_ptrs[ch_idx] = buf.as_ptr();
+                }
+
+                for (ch_idx, buf) in self.out_bufs.iter_mut().take(num_out).enumerate() {
+                    buf[..frames].fill(0.0);
+                    self.out_ptrs[ch_idx] = buf.as_mut_ptr();
+                }
+
+                unsafe {
+                    let mut audio_buf = AudioBuffer::from_raw(
+                        num_in,
+                        num_out,
+                        self.in_ptrs.as_mut_ptr(),
+                        self.out_ptrs.as_mut_ptr(),
+                        frames,
+                    );
+                    self.instance.process(&mut audio_buf);
+                }
+
+                l_slice.copy_from_slice(&self.out_bufs[0][..frames]);
+                if num_out >= 2 {
+                    r_slice.copy_from_slice(&self.out_bufs[1][..frames]);
+                } else {
+                    r_slice.copy_from_slice(&self.out_bufs[0][..frames]);
+                }
+                offset += frames;
+            }
+        }
+
+        pub fn process_instrument(&mut self, left: &mut [f32], right: &mut [f32]) {
+            if !self.midi_queue.is_empty() {
+                let count = self.midi_queue.len().min(MAX_VST_MIDI_EVENTS);
+                let mut raw_events = RawVstEvents {
+                    num_events: count as i32,
+                    reserved: 0,
+                    events: [std::ptr::null_mut(); MAX_VST_MIDI_EVENTS],
+                };
+                for (i, ev) in self.midi_queue.iter_mut().take(count).enumerate() {
+                    raw_events.events[i] = ev as *mut RawVstMidiEvent as *mut vst::api::Event;
+                }
+                unsafe {
+                    let ev_ptr = (&raw_events) as *const RawVstEvents<MAX_VST_MIDI_EVENTS>
+                        as *const vst::api::Events;
+                    self.instance.process_events(&*ev_ptr);
+                }
+                self.midi_queue.clear();
+            }
+
+            if self.bypassed.load(Ordering::Relaxed) {
+                left.fill(0.0);
+                right.fill(0.0);
+                return;
+            }
+
+            let total_frames = left.len().min(right.len());
+            let num_in = self.num_in;
+            let num_out = self.num_out;
+            if total_frames == 0 || num_out == 0 {
+                return;
+            }
+
+            let mut offset = 0;
+            while offset < total_frames {
+                let frames = (total_frames - offset).min(MAX_VST_BLOCK);
+                let l_slice = &mut left[offset..offset + frames];
+                let r_slice = &mut right[offset..offset + frames];
+
+                for (ch_idx, buf) in self.in_bufs.iter_mut().take(num_in).enumerate() {
+                    buf[..frames].fill(0.0);
                     self.in_ptrs[ch_idx] = buf.as_ptr();
                 }
 
@@ -666,6 +848,20 @@ pub(crate) mod vst2_host {
             )
         }
 
+        pub fn load_instrument(
+            _id: u64,
+            _path: &Path,
+            _sample_rate: f32,
+            _bypassed: Arc<AtomicBool>,
+        ) -> Result<(Self, Option<()>), String> {
+            Err(
+                "VST2i instrument hosting is currently supported on Windows only (CLAP/VST3 planned)."
+                    .to_string(),
+            )
+        }
+
+        pub fn queue_midi_event(&mut self, _status: u8, _data1: u8, _data2: u8) {}
+
         pub fn shutdown_and_drop(self) {}
 
         pub fn set_sample_rate(&mut self, _sample_rate: f32) {}
@@ -677,6 +873,8 @@ pub(crate) mod vst2_host {
         pub fn apply_state(&mut self, _state: &VstCapturedState) {}
 
         pub fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+
+        pub fn process_instrument(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
     }
 
     pub struct VstGuiManager;

@@ -129,10 +129,10 @@ impl AllpassFilter {
 }
 
 pub(crate) struct StereoReverb {
-    pub(crate) hall_combs_l: [CombFilter; 4],
-    pub(crate) hall_combs_r: [CombFilter; 4],
-    pub(crate) hall_ap_l: [AllpassFilter; 2],
-    pub(crate) hall_ap_r: [AllpassFilter; 2],
+    pub(crate) hall_combs_l: [CombFilter; 8],
+    pub(crate) hall_combs_r: [CombFilter; 8],
+    pub(crate) hall_ap_l: [AllpassFilter; 4],
+    pub(crate) hall_ap_r: [AllpassFilter; 4],
 
     pub(crate) plate_in_ap: [AllpassFilter; 4],
     pub(crate) plate_tank_ap_l: [AllpassFilter; 2],
@@ -167,15 +167,33 @@ impl StereoReverb {
                 CombFilter::new(s(1188)),
                 CombFilter::new(s(1277)),
                 CombFilter::new(s(1356)),
+                CombFilter::new(s(1422)),
+                CombFilter::new(s(1491)),
+                CombFilter::new(s(1557)),
+                CombFilter::new(s(1617)),
             ],
             hall_combs_r: [
                 CombFilter::new(s(1139)),
                 CombFilter::new(s(1211)),
                 CombFilter::new(s(1300)),
                 CombFilter::new(s(1379)),
+                CombFilter::new(s(1445)),
+                CombFilter::new(s(1514)),
+                CombFilter::new(s(1580)),
+                CombFilter::new(s(1640)),
             ],
-            hall_ap_l: [AllpassFilter::new(s(556)), AllpassFilter::new(s(441))],
-            hall_ap_r: [AllpassFilter::new(s(579)), AllpassFilter::new(s(464))],
+            hall_ap_l: [
+                AllpassFilter::new(s(556)),
+                AllpassFilter::new(s(441)),
+                AllpassFilter::new(s(341)),
+                AllpassFilter::new(s(225)),
+            ],
+            hall_ap_r: [
+                AllpassFilter::new(s(579)),
+                AllpassFilter::new(s(464)),
+                AllpassFilter::new(s(364)),
+                AllpassFilter::new(s(248)),
+            ],
 
             plate_in_ap: [
                 AllpassFilter::new(s(142)),
@@ -281,7 +299,12 @@ impl StereoReverb {
 
         match algo {
             ReverbAlgorithm::FreeverbHall => {
-                let feedback = (0.65 + combined_decay * 0.315).min(0.968);
+                // Authentic Jezar Freeverb: 8 parallel combs + 4 series allpasses,
+                // damping scaled by 0.40, and room feedback spanning 0.70..=0.98
+                // (scaled down smoothly when the Feedback dial is below 100%).
+                let fv_damp1 = damp.clamp(0.0, 1.0) * 0.40;
+                let fv_damp2 = 1.0 - fv_damp1;
+                let feedback = (0.70 + size_norm * 0.28 * (0.25 + 0.75 * fb_norm)).clamp(0.0, 0.98);
                 for i in 0..left.len() {
                     let in_l = left[i];
                     let in_r = right[i];
@@ -289,11 +312,11 @@ impl StereoReverb {
 
                     let mut out_l = 0.0;
                     let mut out_r = 0.0;
-                    for c in 0..4 {
-                        out_l += self.hall_combs_l[c].process(mono_in, feedback, damp1, damp2);
-                        out_r += self.hall_combs_r[c].process(mono_in, feedback, damp1, damp2);
+                    for c in 0..8 {
+                        out_l += self.hall_combs_l[c].process(mono_in, feedback, fv_damp1, fv_damp2);
+                        out_r += self.hall_combs_r[c].process(mono_in, feedback, fv_damp1, fv_damp2);
                     }
-                    for a in 0..2 {
+                    for a in 0..4 {
                         out_l = self.hall_ap_l[a].process_with_gain(out_l, 0.5);
                         out_r = self.hall_ap_r[a].process_with_gain(out_r, 0.5);
                     }

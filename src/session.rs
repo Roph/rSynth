@@ -71,6 +71,132 @@ pub(crate) struct ReverbPresetData {
     pub(crate) reverb_feedback: f32,
 }
 
+/// Parses a VSampler `.vfxb` bank file (big-endian Steinberg VST2 FXB/FXP) and
+/// strictly validates that it belongs to VSampler's Freeverb plugin (`vRps`).
+/// Returns `(preset_name, ReverbPresetData)` entries using Freeverb's classic
+/// `scalewet = 3.0` and `scaledry = 2.0` dB mapping.
+pub(crate) fn parse_vsampler_reverb_vfxb(bytes: &[u8]) -> Result<Vec<(String, ReverbPresetData)>, String> {
+    let read_u32_be = |off: usize| -> Result<u32, String> {
+        let slice = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| "Truncated .vfxb file header.".to_string())?;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let read_f32_be = |off: usize| -> Result<f32, String> {
+        Ok(f32::from_bits(read_u32_be(off)?))
+    };
+
+    if bytes.len() < 156 {
+        return Err("File is too small to be a valid VSampler .vfxb bank.".to_string());
+    }
+    if &bytes[0..4] != b"CcnK" || &bytes[8..12] != b"FxBk" {
+        return Err("File is not a valid VST2/VSampler FXB bank (.vfxb).".to_string());
+    }
+    let fx_id = &bytes[16..20];
+    if fx_id != b"vRps" {
+        let id_txt = String::from_utf8_lossy(fx_id);
+        return Err(format!(
+            "This .vfxb file is for VSampler effect '{}', not Reverb ('vRps').",
+            id_txt
+        ));
+    }
+
+    let num_programs = read_u32_be(24)? as usize;
+    if num_programs == 0 || num_programs > 256 {
+        return Err(format!(
+            "Invalid program count ({}) in .vfxb reverb bank.",
+            num_programs
+        ));
+    }
+
+    let mut presets = Vec::with_capacity(num_programs);
+    let mut pos = 156usize;
+    for i in 0..num_programs {
+        if pos + 56 > bytes.len() {
+            return Err(format!("Unexpected end of .vfxb file at preset {}.", i));
+        }
+        if &bytes[pos..pos + 4] != b"CcnK" || &bytes[pos + 8..pos + 12] != b"FxCk" {
+            return Err(format!(
+                "Invalid preset chunk header at index {} in .vfxb file.",
+                i
+            ));
+        }
+        if &bytes[pos + 16..pos + 20] != b"vRps" {
+            return Err(format!(
+                "Preset {} in .vfxb file does not belong to VSampler Reverb ('vRps').",
+                i
+            ));
+        }
+        let byte_size = read_u32_be(pos + 4)? as usize;
+        let num_params = read_u32_be(pos + 24)? as usize;
+        if num_params != 6 {
+            return Err(format!(
+                "Unexpected parameter count ({}) in .vfxb reverb preset {} (expected 6).",
+                num_params, i
+            ));
+        }
+        let params_end = pos + 56 + num_params * 4;
+        if params_end > bytes.len() {
+            return Err(format!("Truncated parameter data in .vfxb preset {}.", i));
+        }
+
+        let name_slice = &bytes[pos + 28..pos + 56];
+        let nul_pos = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+        let raw_name = String::from_utf8_lossy(&name_slice[..nul_pos]).trim().to_string();
+        let name = if raw_name.is_empty() {
+            format!("Preset {}", i + 1)
+        } else {
+            raw_name
+        };
+
+        let mut p = [0.0_f32; 6];
+        for (idx, dst) in p.iter_mut().enumerate() {
+            let v = read_f32_be(pos + 56 + idx * 4)?;
+            if !v.is_finite() || !(-0.01..=1.01).contains(&v) {
+                return Err(format!(
+                    "Out-of-range parameter value ({}) in .vfxb preset '{}'.",
+                    v, name
+                ));
+            }
+            *dst = v.clamp(0.0, 1.0);
+        }
+
+        let wet_db = if p[3] <= 1.0e-4 {
+            -60.0
+        } else {
+            (20.0 * (p[3] * 3.0).log10()).clamp(-60.0, 12.0)
+        };
+        let dry_db = if p[4] <= 1.0e-4 {
+            -60.0
+        } else {
+            (20.0 * (p[4] * 2.0).log10()).clamp(-60.0, 12.0)
+        };
+
+        presets.push((
+            name,
+            ReverbPresetData {
+                reverb_algo: 0, // Freeverb Studio Hall
+                reverb_size: p[0],
+                reverb_damp: p[1],
+                reverb_width: p[2],
+                reverb_mix: wet_db,
+                reverb_dry_db: dry_db,
+                reverb_feedback: p[5],
+            },
+        ));
+
+        // VSampler leaves byteSize == 0 in its FXB/FXP headers, so advance by
+        // the exact chunk payload size unless a standard non-zero size is given.
+        pos = if byte_size == 0 {
+            params_end
+        } else {
+            (pos + 8 + byte_size).max(params_end)
+        };
+    }
+
+    Ok(presets)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EqPresetData {
     #[serde(default)]
@@ -114,6 +240,8 @@ pub(crate) struct ChannelSessionData {
     #[serde(default)]
     pub(crate) locked_preset: Option<(u16, u8)>,
     #[serde(default)]
+    pub(crate) vsti_slot: Option<VstSlotSessionData>,
+    #[serde(default)]
     pub(crate) vst_slots: Vec<VstSlotSessionData>,
 }
 
@@ -155,6 +283,13 @@ impl RophSynthApp {
         let (tx, rx) = unbounded();
         let _ = self.audio_tx.send(AudioCmd::CaptureAllVstStates { reply: tx });
         let (ch_vst_states, m_vst_states) = rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .unwrap_or_default();
+        let (vsti_tx, vsti_rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::CaptureAllVstiStates { reply: vsti_tx });
+        let ch_vsti_states = vsti_rx
             .recv_timeout(std::time::Duration::from_millis(250))
             .unwrap_or_default();
 
@@ -207,6 +342,18 @@ impl RophSynthApp {
                         .as_ref()
                         .map(|p| p.to_string_lossy().to_string()),
                     locked_preset: self.channel_locked_preset[ch],
+                    vsti_slot: self.channel_vsti_ui[ch].as_ref().map(|v| {
+                        let st = ch_vsti_states
+                            .get(ch)
+                            .and_then(|opt| opt.as_ref())
+                            .filter(|(id, _)| *id == v.id)
+                            .map(|(_, s)| s.clone());
+                        VstSlotSessionData {
+                            dll_path: v.dll_path.to_string_lossy().to_string(),
+                            bypassed: v.bypassed.load(Ordering::Relaxed),
+                            state: st,
+                        }
+                    }),
                     vst_slots,
                 }
             })
@@ -428,6 +575,34 @@ impl RophSynthApp {
                     .send(AudioCmd::SetChannelLock { ch, lock: Some(lock) });
             } else {
                 self.release_channel_lock(ch);
+            }
+
+            self.unload_channel_vsti(ch);
+            if let Some(vi) = &ch_data.vsti_slot {
+                let p = PathBuf::from(&vi.dll_path);
+                if p.exists() && verify_static_vst2_dll(&p).is_ok() {
+                    let id = self.next_vst_id;
+                    self.next_vst_id += 1;
+                    let byp = Arc::new(AtomicBool::new(vi.bypassed));
+                    if let Ok((mut slot, editor_opt)) =
+                        TrackVstSlot::load_instrument(id, &p, self.sample_rate, Arc::clone(&byp))
+                    {
+                        if let Some(st) = &vi.state {
+                            slot.apply_state(st);
+                        }
+                        let name = slot.name.clone();
+                        if let Some(ed) = editor_opt {
+                            self.vst_gui_manager.register_editor(id, name.clone(), ed);
+                        }
+                        self.channel_vsti_ui[ch] = Some(UiVstInfo {
+                            id,
+                            name,
+                            dll_path: p,
+                            bypassed: byp,
+                        });
+                        let _ = self.audio_tx.send(AudioCmd::SetChannelVsti { ch, slot });
+                    }
+                }
             }
 
             self.unload_all_channel_vsts(ch);

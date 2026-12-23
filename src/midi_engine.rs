@@ -477,6 +477,25 @@ pub(crate) enum AudioCmd {
     AuditionNoteOff {
         key: i32,
     },
+    SetChannelVsti {
+        ch: usize,
+        slot: TrackVstSlot,
+    },
+    DetachChannelVsti {
+        ch: usize,
+        reply: Sender<Option<TrackVstSlot>>,
+    },
+    CaptureChannelVstiState {
+        ch: usize,
+        reply: Sender<Option<VstCapturedState>>,
+    },
+    ApplyChannelVstiState {
+        ch: usize,
+        state: VstCapturedState,
+    },
+    CaptureAllVstiStates {
+        reply: Sender<Vec<Option<(u64, VstCapturedState)>>>,
+    },
     AddChannelVst {
         ch: usize,
         slot: TrackVstSlot,
@@ -931,6 +950,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) debug_watch_ch: Option<(usize, u8, u8, u32)>,
     pub(crate) reverbs: [StereoReverb; NUM_CHANNELS],
     pub(crate) eqs: [StereoGraphicEq12; NUM_CHANNELS],
+    pub(crate) channel_vsti: [Option<TrackVstSlot>; NUM_CHANNELS],
     pub(crate) channel_vsts: [Vec<TrackVstSlot>; NUM_CHANNELS],
     pub(crate) master_vsts: Vec<TrackVstSlot>,
     pub(crate) wav_writer: Option<WavRecorder>,
@@ -1187,7 +1207,13 @@ impl AudioThreadDsp {
                 shared_audio.channels[ch].clear_note_hits();
             }
 
-            if let Some(synth) = self.synths[ch].as_mut() {
+            if !route_external_midi_out {
+                if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                    vsti.queue_midi_event(0xB0 | (ch as u8), mapped_cc, val);
+                } else if let Some(synth) = self.synths[ch].as_mut() {
+                    let _ = synth.process_midi_message(ch as u8, 0xB0, mapped_cc, val);
+                }
+            } else if let Some(synth) = self.synths[ch].as_mut() {
                 let _ = synth.process_midi_message(ch as u8, 0xB0, mapped_cc, val);
             }
         } else if status_hi == 0xC0 {
@@ -1201,7 +1227,13 @@ impl AudioThreadDsp {
             if self.locked_preset[ch].is_some() {
                 return;
             }
-            if let Some(synth) = self.synths[ch].as_mut() {
+            if !route_external_midi_out {
+                if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                    vsti.queue_midi_event(0xC0 | (ch as u8), prog, 0);
+                } else if let Some(synth) = self.synths[ch].as_mut() {
+                    let _ = synth.process_midi_message(ch as u8, 0xC0, prog, 0);
+                }
+            } else if let Some(synth) = self.synths[ch].as_mut() {
                 let _ = synth.process_midi_message(ch as u8, 0xC0, prog, 0);
             }
             let bank = resolve_midi_bank(ch, self.bank_msb[ch], self.bank_lsb[ch]);
@@ -1315,6 +1347,9 @@ impl AudioThreadDsp {
                         out_d2,
                     ));
                 }
+            } else if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                let out_d2 = if status_hi == 0xD0 { 0 } else { synth_d2 };
+                vsti.queue_midi_event(status_hi | (ch as u8), out_d1, out_d2);
             } else if let Some(synth) = self.synths[ch].as_mut() {
                 let _ = synth.process_midi_message(ch as u8, status_hi, out_d1, synth_d2);
             }
@@ -1325,6 +1360,10 @@ impl AudioThreadDsp {
         for ch in 0..NUM_CHANNELS {
             self.active_notes[ch].fill(false);
             self.rabit_active_notes[ch].fill(false);
+            if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                vsti.queue_midi_event(0xB0 | (ch as u8), 123, 0);
+                vsti.queue_midi_event(0xB0 | (ch as u8), 120, 0);
+            }
             if let Some(synth) = self.synths[ch].as_mut() {
                 synth.note_off_all(true);
             }
@@ -1454,6 +1493,9 @@ impl AudioThreadDsp {
         }
         self.rebuild_all_channel_synths_quiet(shared_audio);
         for ch in 0..NUM_CHANNELS {
+            if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                vsti.set_sample_rate(new_sr);
+            }
             for slot in &mut self.channel_vsts[ch] {
                 slot.set_sample_rate(new_sr);
             }
@@ -1587,6 +1629,47 @@ impl AudioThreadDsp {
                         self.audition_notes[key as usize] = false;
                     }
                 }
+            }
+            AudioCmd::SetChannelVsti { ch, slot } => {
+                if ch < NUM_CHANNELS {
+                    if let Some(synth) = self.synths[ch].as_mut() {
+                        synth.note_off_all(true);
+                    }
+                    self.channel_vsti[ch] = Some(slot);
+                }
+            }
+            AudioCmd::DetachChannelVsti { ch, reply } => {
+                let detached = if ch < NUM_CHANNELS {
+                    self.channel_vsti[ch].take()
+                } else {
+                    None
+                };
+                let _ = reply.send(detached);
+            }
+            AudioCmd::CaptureChannelVstiState { ch, reply } => {
+                let res = if ch < NUM_CHANNELS {
+                    self.channel_vsti[ch].as_mut().map(|s| s.capture_state())
+                } else {
+                    None
+                };
+                let _ = reply.send(res);
+            }
+            AudioCmd::ApplyChannelVstiState { ch, state } => {
+                if ch < NUM_CHANNELS {
+                    if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                        vsti.apply_state(&state);
+                    }
+                }
+            }
+            AudioCmd::CaptureAllVstiStates { reply } => {
+                let vsti_states: Vec<Option<(u64, VstCapturedState)>> = (0..NUM_CHANNELS)
+                    .map(|c| {
+                        self.channel_vsti[c]
+                            .as_mut()
+                            .map(|s| (s.id, s.capture_state()))
+                    })
+                    .collect();
+                let _ = reply.send(vsti_states);
             }
             AudioCmd::AddChannelVst { ch, slot } => {
                 if ch < NUM_CHANNELS {
@@ -2126,10 +2209,11 @@ impl AudioThreadDsp {
 
         for ch in 0..NUM_CHANNELS {
             let c_atom = &shared_audio.channels[ch];
-            let synth_idle = self.synths[ch]
-                .as_ref()
-                .map(|s| s.is_idle_silent())
-                .unwrap_or(true);
+            let synth_idle = self.channel_vsti[ch].is_none()
+                && self.synths[ch]
+                    .as_ref()
+                    .map(|s| s.is_idle_silent())
+                    .unwrap_or(true);
             let debug_watching = self
                 .debug_watch_ch
                 .is_some_and(|(w_ch, _, _, rem)| w_ch == ch && rem > 0);
@@ -2153,7 +2237,9 @@ impl AudioThreadDsp {
             self.ch_l[..frames].fill(0.0);
             self.ch_r[..frames].fill(0.0);
 
-            if let Some(synth) = self.synths[ch].as_mut() {
+            if let Some(vsti) = self.channel_vsti[ch].as_mut() {
+                vsti.process_instrument(&mut self.ch_l[..frames], &mut self.ch_r[..frames]);
+            } else if let Some(synth) = self.synths[ch].as_mut() {
                 synth.render_planar(&mut self.ch_l[..frames], &mut self.ch_r[..frames]);
                 total_voices = total_voices.saturating_add(synth.active_voice_count() as u32);
             }

@@ -33,7 +33,8 @@ use crate::midi_engine::{
 };
 use crate::pipe::{spawn_rabit_pipe_server, PipeControl};
 use crate::session::{
-    AutosaveFileData, EqPresetData, MixerSessionData, ReverbPresetData, VstPresetFileData,
+    parse_vsampler_reverb_vfxb, AutosaveFileData, EqPresetData, MixerSessionData, ReverbPresetData,
+    VstPresetFileData,
 };
 use crate::ui::dnd::UiDropZones;
 use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState, VstGuiManager};
@@ -100,8 +101,10 @@ pub(crate) struct RophSynthApp {
     pub(crate) shuffle_rng_state: u64,
 
     pub(crate) next_vst_id: u64,
+    pub(crate) channel_vsti_ui: [Option<UiVstInfo>; NUM_CHANNELS],
     pub(crate) channel_vst_ui: [Vec<UiVstInfo>; NUM_CHANNELS],
     pub(crate) master_vst_ui: Vec<UiVstInfo>,
+    pub(crate) pending_vfxb_import: Option<(usize, String, Vec<(String, ReverbPresetData)>)>,
 
     pub(crate) open_fx_drawer_ch: Option<usize>,
     pub(crate) show_master_fx_drawer: bool,
@@ -175,6 +178,7 @@ impl RophSynthApp {
             debug_watch_ch: None,
             reverbs: std::array::from_fn(|_| StereoReverb::new(initial_sr)),
             eqs: std::array::from_fn(|_| StereoGraphicEq12::new(initial_sr)),
+            channel_vsti: std::array::from_fn(|_| None),
             channel_vsts: std::array::from_fn(|_| Vec::new()),
             master_vsts: Vec::new(),
             wav_writer: None,
@@ -319,8 +323,10 @@ impl RophSynthApp {
             last_observed_song_finish_count: 0,
             shuffle_rng_state: 0x5EED_CAFE_BABE_1234,
             next_vst_id: 1,
+            channel_vsti_ui: std::array::from_fn(|_| None),
             channel_vst_ui: std::array::from_fn(|_| Vec::new()),
             master_vst_ui: Vec::new(),
+            pending_vfxb_import: None,
             vst_gui_manager: VstGuiManager::new(),
             open_fx_drawer_ch: None,
             show_master_fx_drawer: false,
@@ -741,11 +747,13 @@ impl RophSynthApp {
             .midi_current_bpm_bits
             .store(f32_to_bits(120.0), Ordering::Relaxed);
 
-        // Unload all channel & master VSTs and close drawers
+        // Unload all channel VST2is, channel & master VSTs and close drawers
         for ch in 0..NUM_CHANNELS {
+            self.unload_channel_vsti(ch);
             self.unload_all_channel_vsts(ch);
         }
         self.unload_all_master_vsts();
+        self.pending_vfxb_import = None;
         self.open_fx_drawer_ch = None;
         self.show_master_fx_drawer = false;
 
@@ -1156,6 +1164,108 @@ impl RophSynthApp {
         }
     }
 
+    pub(crate) fn unload_channel_vsti(&mut self, ch: usize) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Some(old) = self.channel_vsti_ui[ch].take() {
+            self.vst_gui_manager.destroy_slot_editor(old.id);
+        }
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::DetachChannelVsti { ch, reply: tx });
+        if let Ok(Some(slot)) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            slot.shutdown_and_drop();
+        }
+    }
+
+    pub(crate) fn request_channel_vsti_state(&self, ch: usize) -> Option<VstCapturedState> {
+        let (tx, rx) = unbounded();
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::CaptureChannelVstiState { ch, reply: tx });
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn load_channel_vsti_from_path(
+        &mut self,
+        ch: usize,
+        path: PathBuf,
+        silent_on_reject: bool,
+    ) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        if let Err(err) = verify_static_vst2_dll(&path) {
+            if !silent_on_reject {
+                show_windows_error_dialog("VST2i Load Error", &err);
+            }
+            return;
+        }
+        let id = self.next_vst_id;
+        self.next_vst_id += 1;
+        let byp = Arc::new(AtomicBool::new(false));
+        match TrackVstSlot::load_instrument(id, &path, self.sample_rate, Arc::clone(&byp)) {
+            Ok((slot, editor_opt)) => {
+                self.unload_channel_vsti(ch);
+                let name = slot.name.clone();
+                if let Some(ed) = editor_opt {
+                    self.vst_gui_manager.register_editor(id, name.clone(), ed);
+                }
+                self.channel_vsti_ui[ch] = Some(UiVstInfo {
+                    id,
+                    name,
+                    dll_path: path.clone(),
+                    bypassed: byp,
+                });
+                let _ = self.audio_tx.send(AudioCmd::SetChannelVsti { ch, slot });
+                AppConfig::populate_dir_if_empty(&mut self.config.last_vst_dir, &path);
+                self.config.save();
+            }
+            Err(err) => {
+                if !silent_on_reject {
+                    show_windows_error_dialog("VST2i Load Error", &err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_channel_vsti_preset_from_path(&mut self, ch: usize, path: PathBuf) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        let Some(info) = self.channel_vsti_ui[ch].clone() else {
+            return;
+        };
+        let Ok(txt) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(pr) = serde_json::from_str::<VstPresetFileData>(&txt) else {
+            return;
+        };
+        if !Self::vst_preset_matches_slot(&info, &pr) {
+            show_windows_error_dialog(
+                "VST2i Preset Mismatch",
+                &format!(
+                    "Preset '{}' does not match the loaded VST2i '{}' on Channel {:02}.",
+                    pr.vst_name,
+                    info.name,
+                    ch + 1
+                ),
+            );
+            return;
+        }
+        let _ = self.audio_tx.send(AudioCmd::ApplyChannelVstiState {
+            ch,
+            state: pr.state,
+        });
+        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+        self.config.save();
+    }
+
     pub(crate) fn load_channel_vst_from_path(
         &mut self,
         ch: usize,
@@ -1232,26 +1342,68 @@ impl RophSynthApp {
         }
     }
 
+    pub(crate) fn apply_reverb_preset(&mut self, ch: usize, pr: &ReverbPresetData) {
+        if ch >= NUM_CHANNELS {
+            return;
+        }
+        let c = &self.shared.channels[ch];
+        c.reverb_algo.store(pr.reverb_algo, Ordering::Relaxed);
+        c.reverb_mix
+            .store(f32_to_bits(pr.reverb_mix), Ordering::Relaxed);
+        c.reverb_dry_db
+            .store(f32_to_bits(pr.reverb_dry_db), Ordering::Relaxed);
+        c.reverb_size
+            .store(f32_to_bits(pr.reverb_size), Ordering::Relaxed);
+        c.reverb_width
+            .store(f32_to_bits(pr.reverb_width), Ordering::Relaxed);
+        c.reverb_damp
+            .store(f32_to_bits(pr.reverb_damp), Ordering::Relaxed);
+        c.reverb_feedback
+            .store(f32_to_bits(pr.reverb_feedback), Ordering::Relaxed);
+    }
+
     pub(crate) fn load_reverb_preset_from_path(&mut self, ch: usize, path: PathBuf) {
         if ch >= NUM_CHANNELS {
             return;
         }
+        let is_vfxb = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vfxb"));
+        if is_vfxb {
+            match fs::read(&path) {
+                Ok(bytes) => match parse_vsampler_reverb_vfxb(&bytes) {
+                    Ok(presets) if presets.len() == 1 => {
+                        self.apply_reverb_preset(ch, &presets[0].1);
+                        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+                        self.config.save();
+                    }
+                    Ok(presets) => {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("reverb.vfxb")
+                            .to_string();
+                        self.pending_vfxb_import = Some((ch, fname, presets));
+                        AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
+                        self.config.save();
+                    }
+                    Err(err) => {
+                        show_windows_error_dialog("VSampler .vfxb Import Error", &err);
+                    }
+                },
+                Err(err) => {
+                    show_windows_error_dialog(
+                        "VSampler .vfxb Import Error",
+                        &format!("Could not read .vfxb file: {}", err),
+                    );
+                }
+            }
+            return;
+        }
         if let Ok(txt) = fs::read_to_string(&path) {
             if let Ok(pr) = serde_json::from_str::<ReverbPresetData>(&txt) {
-                let c = &self.shared.channels[ch];
-                c.reverb_algo.store(pr.reverb_algo, Ordering::Relaxed);
-                c.reverb_mix
-                    .store(f32_to_bits(pr.reverb_mix), Ordering::Relaxed);
-                c.reverb_dry_db
-                    .store(f32_to_bits(pr.reverb_dry_db), Ordering::Relaxed);
-                c.reverb_size
-                    .store(f32_to_bits(pr.reverb_size), Ordering::Relaxed);
-                c.reverb_width
-                    .store(f32_to_bits(pr.reverb_width), Ordering::Relaxed);
-                c.reverb_damp
-                    .store(f32_to_bits(pr.reverb_damp), Ordering::Relaxed);
-                c.reverb_feedback
-                    .store(f32_to_bits(pr.reverb_feedback), Ordering::Relaxed);
+                self.apply_reverb_preset(ch, &pr);
                 AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &path);
                 self.config.save();
             }
@@ -1547,7 +1699,8 @@ impl RophSynthApp {
                 }
             }
             PendingFileDialog::LoadReverb { ch } => {
-                let mut dlg = rfd::FileDialog::new().add_filter("Reverb Preset", &["reverb.json"]);
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("Reverb Preset", &["reverb.json", "vfxb"]);
                 if let Some(dir) = &self.config.last_fx_dir {
                     if !dir.trim().is_empty() {
                         dlg = dlg.set_directory(dir);
@@ -1555,6 +1708,78 @@ impl RophSynthApp {
                 }
                 if let Some(p) = dlg.pick_file() {
                     self.load_reverb_preset_from_path(ch, p);
+                }
+            }
+            PendingFileDialog::LoadReverbVfxb { ch } => {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("VSampler Reverb Bank (*.vfxb)", &["vfxb"]);
+                if let Some(dir) = &self.config.last_fx_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_reverb_preset_from_path(ch, p);
+                }
+            }
+            PendingFileDialog::LoadChannelVsti { ch } => {
+                let mut dlg =
+                    rfd::FileDialog::new().add_filter("64-bit VST2i Instrument (*.dll)", &["dll"]);
+                if let Some(dir) = &self.config.last_vst_dir {
+                    if !dir.trim().is_empty() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.load_channel_vsti_from_path(ch, p, false);
+                }
+            }
+            PendingFileDialog::SaveChannelVstiPreset { ch } => {
+                if let Some(info) = self.channel_vsti_ui[ch].clone() {
+                    if let Some(st) = self.request_channel_vsti_state(ch) {
+                        let safe_vst = sanitize_filename_component(&info.name);
+                        let suffix = format!(".{}.vst.json", safe_vst);
+                        let default_fname = format!("Preset{}", suffix);
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter(&format!("{} Preset", info.name), &["vst.json"])
+                            .set_file_name(&default_fname);
+                        if let Some(dir) = &self.config.last_fx_dir {
+                            if !dir.trim().is_empty() {
+                                dlg = dlg.set_directory(dir);
+                            }
+                        }
+                        if let Some(raw_p) = dlg.save_file() {
+                            let p = ensure_compound_extension(raw_p, &suffix);
+                            let preset = VstPresetFileData {
+                                vst_name: info.name.clone(),
+                                dll_path: Some(info.dll_path.to_string_lossy().to_string()),
+                                state: st,
+                            };
+                            if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                                let _ = fs::write(&p, json);
+                                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                                self.config.save();
+                            }
+                        }
+                    }
+                }
+            }
+            PendingFileDialog::LoadChannelVstiPreset { ch } => {
+                if let Some(info) = self.channel_vsti_ui[ch].clone() {
+                    let safe_vst = sanitize_filename_component(&info.name);
+                    let specific_ext = format!("{}.vst.json", safe_vst);
+                    let mut dlg = rfd::FileDialog::new().add_filter(
+                        &format!("{} Preset (*{})", info.name, specific_ext),
+                        &[specific_ext.as_str()],
+                    );
+                    if let Some(dir) = &self.config.last_fx_dir {
+                        if !dir.trim().is_empty() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    if let Some(p) = dlg.pick_file() {
+                        self.load_channel_vsti_preset_from_path(ch, p);
+                    }
                 }
             }
             PendingFileDialog::SaveEq { ch } => {
@@ -1866,6 +2091,7 @@ impl eframe::App for RophSynthApp {
         }
 
         for ch in 0..NUM_CHANNELS {
+            self.unload_channel_vsti(ch);
             self.unload_all_channel_vsts(ch);
         }
         self.unload_all_master_vsts();

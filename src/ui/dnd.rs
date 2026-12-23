@@ -66,7 +66,7 @@ impl RophSynthApp {
         if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
             return DropFileKind::MidiOrTbt;
         }
-        if fname_lower.ends_with(".reverb.json") {
+        if fname_lower.ends_with(".reverb.json") || ext_lower == "vfxb" {
             return DropFileKind::ReverbPreset;
         }
         if fname_lower.ends_with(".eq.json") {
