@@ -58,7 +58,10 @@ mod wav_fixtures;
 
 pub use error::Error;
 pub use midi::{midi_note_spans, MidiNote};
-pub use sf2::{encode_font, parse_soundfont, FontRecipe, PresetRef, SoundFont, ZoneMatch};
+pub use sf2::{
+    encode_font, parse_soundfont, parse_soundfont_with_progress, FontRecipe, PresetRef, SoundFont,
+    ZoneMatch,
+};
 pub use synth::{BankSelect, ChorusParams, FilterMode, ReverbModel, ReverbParams, Settings, Synth};
 pub use voice::Interpolation;
 

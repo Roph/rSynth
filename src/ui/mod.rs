@@ -864,7 +864,7 @@ impl RophSynthApp {
     // TOP TOOLBAR
     // ========================================================================
     pub(crate) fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar")
+        let top_resp = egui::TopBottomPanel::top("top_bar")
             .exact_height(30.0)
             .frame(
                 egui::Frame::none()
@@ -1147,6 +1147,52 @@ impl RophSynthApp {
                     });
                 });
             });
+
+        if let Some((frac, indeterminate)) = self.sf_load_progress() {
+            let panel_rect = top_resp.response.rect;
+            let bar_h = 2.0_f32;
+            let y_bottom = panel_rect.bottom();
+            let y_top = y_bottom - bar_h;
+            let full_rect = egui::Rect::from_min_max(
+                Pos2::new(panel_rect.left(), y_top),
+                Pos2::new(panel_rect.right(), y_bottom),
+            );
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("sf_load_progress_bar"),
+            ));
+            let track_col = Color32::from_rgb(56, 20, 44);
+            let magenta = Color32::from_rgb(0xF5, 0x28, 0xAF);
+            painter.rect_filled(full_rect, Rounding::ZERO, track_col);
+            let total_w = full_rect.width().max(1.0);
+            if indeterminate {
+                let seg_w = (total_w * 0.25).max(36.0);
+                let t = (ctx.input(|i| i.time) * 1.1).fract() as f32;
+                let x0 = full_rect.left() + (total_w + seg_w) * t - seg_w;
+                let clamped_l = x0.max(full_rect.left());
+                let clamped_r = (x0 + seg_w).min(full_rect.right());
+                if clamped_r > clamped_l {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            Pos2::new(clamped_l, y_top),
+                            Pos2::new(clamped_r, y_bottom),
+                        ),
+                        Rounding::ZERO,
+                        magenta,
+                    );
+                }
+            } else {
+                let fill_w = (total_w * frac.clamp(0.0, 1.0)).max(2.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        Pos2::new(full_rect.left(), y_top),
+                        Pos2::new((full_rect.left() + fill_w).min(full_rect.right()), y_bottom),
+                    ),
+                    Rounding::ZERO,
+                    magenta,
+                );
+            }
+        }
     }
 
     // ========================================================================

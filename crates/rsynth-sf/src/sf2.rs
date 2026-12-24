@@ -4,6 +4,8 @@
 //! companion, SF3 Vorbis payloads in `smpl`, and the hydra (preset, instrument,
 //! and sample headers).
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use crate::error::Error;
 use crate::gen::{self, INSTRUMENT, KEY_RANGE, SAMPLE_ID, VEL_RANGE};
 use crate::modulator::Modulator;
@@ -483,6 +485,15 @@ impl SoundFont {
 
 /// Parse a SoundFont 2 or SoundFont 3 bank from memory.
 pub fn parse_soundfont(data: &[u8]) -> Result<SoundFont, Error> {
+    parse_soundfont_with_progress(data, |_, _| {})
+}
+
+/// Parse a SoundFont 2 or SoundFont 3 bank from memory, invoking `on_progress(done, total)`
+/// as SF3 samples finish decoding across worker threads.
+pub fn parse_soundfont_with_progress<F>(data: &[u8], on_progress: F) -> Result<SoundFont, Error>
+where
+    F: Fn(usize, usize) + Sync,
+{
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"sfbk" {
         return Err(Error::SoundFont("not a SoundFont 2 RIFF bank".into()));
     }
@@ -529,8 +540,12 @@ pub fn parse_soundfont(data: &[u8]) -> Result<SoundFont, Error> {
         .any(|h| h.sample_type & 0x8000 == 0 && h.sample_type & SAMPLE_TYPE_OGG != 0);
     let is_sf3 = ifil_major == 3 || has_ogg_samples;
     let (samples, sm24) = if is_sf3 {
-        (decode_sf3_samples(smpl, &mut hydra.headers)?, None)
+        (
+            decode_sf3_samples(smpl, &mut hydra.headers, &on_progress)?,
+            None,
+        )
     } else {
+        on_progress(0, 1);
         let samples = read_pcm(smpl)?;
         // SF2.04 §6.2: ignore `sm24` when its size does not match `smpl`'s
         // sample count (allowing the mandatory RIFF even-length pad byte when
@@ -543,6 +558,7 @@ pub fn parse_soundfont(data: &[u8]) -> Result<SoundFont, Error> {
                 None
             }
         });
+        on_progress(1, 1);
         (samples, sm24)
     };
     Ok(SoundFont {
@@ -970,16 +986,54 @@ fn ogg_eos_end(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn decode_sf3_samples(smpl: &[u8], headers: &mut [SampleHeader]) -> Result<Vec<i16>, Error> {
-    let mut pcm: Vec<i16> = Vec::new();
-    for (index, header) in headers.iter_mut().enumerate() {
+#[derive(Clone, Copy)]
+struct Sf3SampleJob {
+    index: usize,
+    start: usize,
+    end: usize,
+    is_ogg: bool,
+}
+
+fn decode_one_sf3_job(smpl: &[u8], job: Sf3SampleJob) -> Result<Vec<i16>, Error> {
+    let raw = &smpl[job.start..job.end];
+    if job.is_ogg {
+        // Trim trailing zero padding strictly after a verified EOS page so
+        // lewton does not reject padded slices, without hiding truncation.
+        let slice = match ogg_eos_end(raw) {
+            Some(eos_end) => &raw[..eos_end],
+            None => raw,
+        };
+        let mut sample_pcm = Vec::new();
+        decode_vorbis_slice(slice, &mut sample_pcm).map_err(|err| {
+            Error::SoundFont(format!(
+                "{err} (sample {}, bytes {}..{})",
+                job.index, job.start, job.end
+            ))
+        })?;
+        Ok(sample_pcm)
+    } else {
+        // Uncompressed 16-bit PCM sample inside a hybrid SF3 bank.
+        read_pcm(raw).map_err(|err| {
+            Error::SoundFont(format!(
+                "{err} (sample {}, bytes {}..{})",
+                job.index, job.start, job.end
+            ))
+        })
+    }
+}
+
+fn decode_sf3_samples<F>(
+    smpl: &[u8],
+    headers: &mut [SampleHeader],
+    on_progress: &F,
+) -> Result<Vec<i16>, Error>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let mut jobs: Vec<Sf3SampleJob> = Vec::with_capacity(headers.len());
+    for (index, header) in headers.iter().enumerate() {
         if header.sample_rate == 0 || header.sample_type & 0x8000 != 0 || header.end <= header.start
         {
-            let pos = pcm.len() as u32;
-            header.start = pos;
-            header.end = pos;
-            header.loop_start = pos;
-            header.loop_end = pos;
             continue;
         }
         let start = header.start as usize;
@@ -989,25 +1043,111 @@ fn decode_sf3_samples(smpl: &[u8], headers: &mut [SampleHeader]) -> Result<Vec<i
                 "SF3 sample points outside the sample chunk".into(),
             ));
         }
-        let raw = &smpl[start..end];
+        jobs.push(Sf3SampleJob {
+            index,
+            start,
+            end,
+            is_ogg: header.sample_type & SAMPLE_TYPE_OGG != 0,
+        });
+    }
+
+    let total_jobs = jobs.len();
+    if total_jobs == 0 {
+        return Err(Error::SoundFont(
+            "SF3 sample chunk did not contain playable audio".into(),
+        ));
+    }
+    on_progress(0, total_jobs);
+
+    let num_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(total_jobs);
+
+    let mut per_sample: Vec<Option<Vec<i16>>> = vec![None; headers.len()];
+    let mut total_pcm_len: usize = 0;
+
+    if num_workers <= 1 {
+        for (done, &job) in jobs.iter().enumerate() {
+            let sample_pcm = decode_one_sf3_job(smpl, job)?;
+            total_pcm_len = total_pcm_len
+                .saturating_add(sample_pcm.len())
+                .saturating_add(SF3_SAMPLE_PADDING);
+            per_sample[job.index] = Some(sample_pcm);
+            on_progress(done + 1, total_jobs);
+        }
+    } else {
+        let next_job = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        let worker_results: Vec<Result<Vec<(usize, Vec<i16>)>, Error>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(num_workers);
+                for _ in 0..num_workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let job_pos = next_job.fetch_add(1, Ordering::Relaxed);
+                            if job_pos >= total_jobs {
+                                break;
+                            }
+                            let job = jobs[job_pos];
+                            match decode_one_sf3_job(smpl, job) {
+                                Ok(sample_pcm) => {
+                                    local.push((job.index, sample_pcm));
+                                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                    on_progress(finished, total_jobs);
+                                }
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(Error::SoundFont(
+                            "SF3 decoder worker thread panicked".into(),
+                        )),
+                    })
+                    .collect()
+            });
+
+        for res in worker_results {
+            for (index, sample_pcm) in res? {
+                total_pcm_len = total_pcm_len
+                    .saturating_add(sample_pcm.len())
+                    .saturating_add(SF3_SAMPLE_PADDING);
+                per_sample[index] = Some(sample_pcm);
+            }
+        }
+    }
+
+    let mut pcm: Vec<i16> = Vec::with_capacity(total_pcm_len);
+    for (index, header) in headers.iter_mut().enumerate() {
+        let Some(sample_pcm) = per_sample[index].take() else {
+            let pos = pcm.len() as u32;
+            header.start = pos;
+            header.end = pos;
+            header.loop_start = pos;
+            header.loop_end = pos;
+            continue;
+        };
         let base = pcm.len() as u32;
+        pcm.extend_from_slice(&sample_pcm);
         if header.sample_type & SAMPLE_TYPE_OGG != 0 {
-            // Trim trailing zero padding strictly after a verified EOS page so
-            // lewton does not reject padded slices, without hiding truncation.
-            let slice = match ogg_eos_end(raw) {
-                Some(eos_end) => &raw[..eos_end],
-                None => raw,
-            };
-            decode_vorbis_slice(slice, &mut pcm).map_err(|err| {
-                Error::SoundFont(format!("{err} (sample {index}, bytes {start}..{end})"))
-            })?;
             header.sample_type &= !SAMPLE_TYPE_OGG;
-        } else {
-            // Uncompressed 16-bit PCM sample inside a hybrid SF3 bank.
-            let uncompressed = read_pcm(raw).map_err(|err| {
-                Error::SoundFont(format!("{err} (sample {index}, bytes {start}..{end})"))
-            })?;
-            pcm.extend_from_slice(&uncompressed);
         }
         let sample_end = pcm.len() as u32;
         let loop_start = header.loop_start;
@@ -1019,11 +1159,13 @@ fn decode_sf3_samples(smpl: &[u8], headers: &mut [SampleHeader]) -> Result<Vec<i
         // Append 46 zero samples (SF2.01 §6.1) so adjacent samples never touch.
         pcm.resize(pcm.len() + SF3_SAMPLE_PADDING, 0);
     }
+
     if pcm.is_empty() {
         return Err(Error::SoundFont(
             "SF3 sample chunk did not contain playable audio".into(),
         ));
     }
+    on_progress(total_jobs, total_jobs);
     Ok(pcm)
 }
 

@@ -13,14 +13,14 @@ mod vst;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
 use midir::{Ignore, MidiInput, MidiInputConnection};
-use rsynth_sf::{parse_soundfont, SoundFont};
+use rsynth_sf::{parse_soundfont_with_progress, SoundFont};
 
 use crate::audio_io::{
     build_and_start_audio_stream, enumerate_audio_output_devices, is_asio_available,
@@ -38,6 +38,35 @@ use crate::session::{
 };
 use crate::ui::dnd::UiDropZones;
 use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState, VstGuiManager};
+
+// ============================================================================
+// ASYNC SOUNDFONT LOADING
+// ============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SfLoadTarget {
+    Global,
+    Channel(usize),
+    Explorer,
+}
+
+#[derive(Clone)]
+pub(crate) enum SfLoadSource {
+    Path(PathBuf),
+    EmbeddedGeneralUser,
+}
+
+pub(crate) struct SfLoadProgress {
+    pub(crate) done: AtomicUsize,
+    pub(crate) total: AtomicUsize,
+}
+
+pub(crate) struct SfLoadResult {
+    pub(crate) request_id: u64,
+    pub(crate) target: SfLoadTarget,
+    pub(crate) path: PathBuf,
+    pub(crate) is_embedded: bool,
+    pub(crate) result: Result<(Arc<SoundFont>, Sf2Catalog), String>,
+}
 
 // ============================================================================
 // MAIN APPLICATION STATE
@@ -76,6 +105,15 @@ pub(crate) struct RophSynthApp {
     pub(crate) channel_custom_sf2_path: [Option<PathBuf>; NUM_CHANNELS],
     pub(crate) channel_custom_catalog: [Option<Sf2Catalog>; NUM_CHANNELS],
     pub(crate) channel_locked_preset: [Option<(u16, u8)>; NUM_CHANNELS],
+
+    pub(crate) sf_load_tx: Sender<SfLoadResult>,
+    pub(crate) sf_load_rx: Receiver<SfLoadResult>,
+    pub(crate) sf_next_request_id: u64,
+    pub(crate) sf_active_global_req: Option<u64>,
+    pub(crate) sf_active_channel_req: [Option<u64>; NUM_CHANNELS],
+    pub(crate) sf_active_explorer_req: Option<u64>,
+    pub(crate) sf_active_loads: Vec<(u64, Arc<SfLoadProgress>, String)>,
+    pub(crate) pending_session_snapshot: bool,
 
     pub(crate) explorer_sf2: Option<Arc<SoundFont>>,
     pub(crate) explorer_sf2_path: Option<PathBuf>,
@@ -146,6 +184,7 @@ impl RophSynthApp {
         let shared = Arc::new(SharedMixerState::new(&config));
         let (audio_tx, audio_rx) = unbounded::<AudioCmd>();
         let (midi_tx, midi_rx) = unbounded::<IncomingMidiEvent>();
+        let (sf_load_tx, sf_load_rx) = unbounded::<SfLoadResult>();
         let midi_out_tx = spawn_midi_out_worker(Arc::clone(&shared));
         if config.midi_output_device.is_some() {
             let _ = midi_out_tx.send(MidiOutCmd::SetDevice(config.midi_output_device.clone()));
@@ -302,6 +341,14 @@ impl RophSynthApp {
             channel_custom_sf2_path: std::array::from_fn(|_| None),
             channel_custom_catalog: std::array::from_fn(|_| None),
             channel_locked_preset: [None; NUM_CHANNELS],
+            sf_load_tx,
+            sf_load_rx,
+            sf_next_request_id: 1,
+            sf_active_global_req: None,
+            sf_active_channel_req: [None; NUM_CHANNELS],
+            sf_active_explorer_req: None,
+            sf_active_loads: Vec::new(),
+            pending_session_snapshot: false,
             explorer_sf2: None,
             explorer_sf2_path: None,
             explorer_catalog: Sf2Catalog::default(),
@@ -407,7 +454,10 @@ impl RophSynthApp {
         if let Some(sf2_path) = cli_sf2.clone() {
             app.load_global_sf2_from_path(sf2_path);
             handled_cli_file = true;
-        } else if app.config.always_load_generaluser_gs && app.global_sf2.is_none() {
+        } else if app.config.always_load_generaluser_gs
+            && app.global_sf2.is_none()
+            && app.sf_active_global_req.is_none()
+        {
             app.load_embedded_generaluser_global();
         }
         if !cli_midi_paths.is_empty() {
@@ -586,20 +636,255 @@ impl RophSynthApp {
         }
     }
 
-    fn parse_sf_from_path(path: &Path) -> Option<Arc<SoundFont>> {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| parse_soundfont(&bytes).ok())
-            .map(Arc::new)
+    fn spawn_sf_load(&mut self, target: SfLoadTarget, source: SfLoadSource) {
+        let request_id = self.sf_next_request_id;
+        self.sf_next_request_id = self.sf_next_request_id.wrapping_add(1).max(1);
+
+        let (prev_req, label, display_path, is_embedded) = match &source {
+            SfLoadSource::Path(p) => (
+                match target {
+                    SfLoadTarget::Global => self.sf_active_global_req.replace(request_id),
+                    SfLoadTarget::Channel(ch) => self.sf_active_channel_req[ch].replace(request_id),
+                    SfLoadTarget::Explorer => self.sf_active_explorer_req.replace(request_id),
+                },
+                format_sf2_display_name(p),
+                p.clone(),
+                false,
+            ),
+            SfLoadSource::EmbeddedGeneralUser => (
+                match target {
+                    SfLoadTarget::Global => self.sf_active_global_req.replace(request_id),
+                    SfLoadTarget::Channel(ch) => self.sf_active_channel_req[ch].replace(request_id),
+                    SfLoadTarget::Explorer => self.sf_active_explorer_req.replace(request_id),
+                },
+                EMBEDDED_GENERALUSER_DISPLAY_NAME.to_string(),
+                PathBuf::from(EMBEDDED_GENERALUSER_ID),
+                true,
+            ),
+        };
+        if let Some(old_id) = prev_req {
+            self.sf_active_loads.retain(|(id, _, _)| *id != old_id);
+        }
+
+        let progress = Arc::new(SfLoadProgress {
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        });
+        self.sf_active_loads
+            .push((request_id, Arc::clone(&progress), label));
+
+        let tx = self.sf_load_tx.clone();
+        std::thread::spawn(move || {
+            let progress_cb = Arc::clone(&progress);
+            let parsed = match source {
+                SfLoadSource::Path(p) => fs::read(&p)
+                    .map_err(|e| format!("Failed to read \"{}\": {}", p.display(), e))
+                    .and_then(|bytes| {
+                        parse_soundfont_with_progress(&bytes, |done, total| {
+                            progress_cb.total.store(total, Ordering::Relaxed);
+                            progress_cb.done.store(done, Ordering::Relaxed);
+                        })
+                        .map_err(|e| format!("Failed to parse \"{}\": {}", p.display(), e))
+                    }),
+                SfLoadSource::EmbeddedGeneralUser => {
+                    parse_soundfont_with_progress(EMBEDDED_GENERALUSER_SF3, |done, total| {
+                        progress_cb.total.store(total, Ordering::Relaxed);
+                        progress_cb.done.store(done, Ordering::Relaxed);
+                    })
+                    .map_err(|e| format!("Failed to parse embedded GeneralUser GS: {}", e))
+                }
+            };
+
+            let result = parsed.map(|sf| {
+                let arc_sf = Arc::new(sf);
+                let cat = Sf2Catalog::from_soundfont(&arc_sf);
+                (arc_sf, cat)
+            });
+
+            let _ = tx.send(SfLoadResult {
+                request_id,
+                target,
+                path: display_path,
+                is_embedded,
+                result,
+            });
+        });
     }
 
-    fn get_or_load_embedded_sf(&mut self) -> Option<Arc<SoundFont>> {
-        if let Some(cached) = &self.embedded_sf_cache {
-            return Some(Arc::clone(cached));
+    pub(crate) fn sf_load_progress(&self) -> Option<(f32, bool)> {
+        if self.sf_active_loads.is_empty() {
+            return None;
         }
-        let sf = Arc::new(parse_soundfont(EMBEDDED_GENERALUSER_SF3).ok()?);
-        self.embedded_sf_cache = Some(Arc::clone(&sf));
-        Some(sf)
+        let mut total_all = 0usize;
+        let mut done_all = 0usize;
+        let mut any_indeterminate = false;
+        for (_, prog, _) in &self.sf_active_loads {
+            let t = prog.total.load(Ordering::Relaxed);
+            let d = prog.done.load(Ordering::Relaxed).min(t);
+            if t == 0 {
+                any_indeterminate = true;
+            } else {
+                total_all = total_all.saturating_add(t);
+                done_all = done_all.saturating_add(d);
+            }
+        }
+        if total_all == 0 || (any_indeterminate && done_all == 0) {
+            Some((0.0, true))
+        } else {
+            let frac = (done_all as f32 / total_all as f32).clamp(0.0, 1.0);
+            Some((frac, false))
+        }
+    }
+
+    fn apply_global_sf_loaded(
+        &mut self,
+        arc_sf2: Arc<SoundFont>,
+        cat: Sf2Catalog,
+        path: PathBuf,
+        is_embedded: bool,
+    ) {
+        let diag_label = if is_embedded {
+            EMBEDDED_GENERALUSER_DISPLAY_NAME.to_string()
+        } else {
+            path.display().to_string()
+        };
+        self.log_sf_diagnostics_if_debug(&diag_label, &arc_sf2);
+        let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
+            sf2: Arc::clone(&arc_sf2),
+        });
+
+        if self.explorer_sf2.is_none() || self.explorer_sf2_path == self.global_sf2_path {
+            self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
+            self.explorer_sf2_path = Some(path.clone());
+            self.explorer_catalog = cat.clone();
+            self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+            self.explorer_selected_patch = 0;
+            self.sync_audition_synth();
+        }
+
+        self.global_sf2 = Some(arc_sf2);
+        self.global_sf2_path = Some(path.clone());
+        self.global_sf2_catalog = cat;
+
+        if !is_embedded {
+            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+            self.config.save();
+        }
+    }
+
+    fn apply_channel_sf_loaded(
+        &mut self,
+        ch: usize,
+        arc_sf2: Arc<SoundFont>,
+        cat: Sf2Catalog,
+        path: PathBuf,
+        is_embedded: bool,
+    ) {
+        if !is_embedded {
+            self.log_sf_diagnostics_if_debug(
+                &format!("Ch {} custom {}", ch + 1, path.display()),
+                &arc_sf2,
+            );
+        }
+        let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
+            ch,
+            sf2: Some(Arc::clone(&arc_sf2)),
+        });
+        self.channel_custom_sf2[ch] = Some(arc_sf2);
+        self.channel_custom_sf2_path[ch] = Some(path.clone());
+        self.channel_custom_catalog[ch] = Some(cat);
+
+        if !is_embedded {
+            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
+            self.config.save();
+        }
+    }
+
+    fn poll_sf_loads(&mut self) {
+        while let Ok(msg) = self.sf_load_rx.try_recv() {
+            self.sf_active_loads
+                .retain(|(id, _, _)| *id != msg.request_id);
+
+            let is_current = match msg.target {
+                SfLoadTarget::Global => {
+                    if self.sf_active_global_req == Some(msg.request_id) {
+                        self.sf_active_global_req = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SfLoadTarget::Channel(ch) => {
+                    if ch < NUM_CHANNELS && self.sf_active_channel_req[ch] == Some(msg.request_id) {
+                        self.sf_active_channel_req[ch] = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SfLoadTarget::Explorer => {
+                    if self.sf_active_explorer_req == Some(msg.request_id) {
+                        self.sf_active_explorer_req = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if !is_current {
+                continue;
+            }
+
+            match msg.result {
+                Ok((arc_sf2, cat)) => {
+                    if msg.is_embedded && self.embedded_sf_cache.is_none() {
+                        self.embedded_sf_cache = Some(Arc::clone(&arc_sf2));
+                    }
+                    match msg.target {
+                        SfLoadTarget::Global => {
+                            self.apply_global_sf_loaded(arc_sf2, cat, msg.path, msg.is_embedded);
+                        }
+                        SfLoadTarget::Channel(ch) => {
+                            self.apply_channel_sf_loaded(
+                                ch,
+                                arc_sf2,
+                                cat,
+                                msg.path,
+                                msg.is_embedded,
+                            );
+                        }
+                        SfLoadTarget::Explorer => {
+                            self.explorer_sf2 = Some(arc_sf2);
+                            self.explorer_sf2_path = Some(msg.path.clone());
+                            self.explorer_catalog = cat.clone();
+                            self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
+                            self.explorer_selected_patch = 0;
+                            self.explorer_scroll_to_selected_frames = 3;
+                            self.sync_audition_synth();
+
+                            if !msg.is_embedded {
+                                AppConfig::populate_dir_if_empty(
+                                    &mut self.config.last_sf2_dir,
+                                    &msg.path,
+                                );
+                                self.config.save();
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    show_windows_error_dialog("SoundFont Load Error", &err);
+                }
+            }
+        }
+
+        if self.pending_session_snapshot && self.sf_active_loads.is_empty() {
+            self.pending_session_snapshot = false;
+            if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+                self.saved_session_snapshot = Some(canonical_json);
+            }
+        }
     }
 
     fn log_sf_diagnostics_if_debug(&self, label: &str, sf: &SoundFont) {
@@ -615,52 +900,23 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_global_sf2_from_path(&mut self, path: PathBuf) {
-        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
-            self.log_sf_diagnostics_if_debug(&path.display().to_string(), &arc_sf2);
-            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-            let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
-                sf2: Arc::clone(&arc_sf2),
-            });
-
-            if self.explorer_sf2.is_none() || self.explorer_sf2_path == self.global_sf2_path {
-                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
-                self.explorer_sf2_path = Some(path.clone());
-                self.explorer_catalog = cat.clone();
-                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
-                self.explorer_selected_patch = 0;
-                self.sync_audition_synth();
-            }
-
-            self.global_sf2 = Some(arc_sf2);
-            self.global_sf2_path = Some(path.clone());
-            self.global_sf2_catalog = cat;
-
-            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
-            self.config.save();
-        }
+        self.spawn_sf_load(SfLoadTarget::Global, SfLoadSource::Path(path));
     }
 
     pub(crate) fn load_embedded_generaluser_global(&mut self) {
-        if let Some(arc_sf2) = self.get_or_load_embedded_sf() {
-            self.log_sf_diagnostics_if_debug(EMBEDDED_GENERALUSER_DISPLAY_NAME, &arc_sf2);
-            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-            let sentinel = PathBuf::from(EMBEDDED_GENERALUSER_ID);
-            let _ = self.audio_tx.send(AudioCmd::LoadGlobalSf2 {
-                sf2: Arc::clone(&arc_sf2),
-            });
-
-            if self.explorer_sf2.is_none() || self.explorer_sf2_path == self.global_sf2_path {
-                self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
-                self.explorer_sf2_path = Some(sentinel.clone());
-                self.explorer_catalog = cat.clone();
-                self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
-                self.explorer_selected_patch = 0;
-                self.sync_audition_synth();
+        if let Some(cached) = self.embedded_sf_cache.as_ref().map(Arc::clone) {
+            if let Some(old_id) = self.sf_active_global_req.take() {
+                self.sf_active_loads.retain(|(id, _, _)| *id != old_id);
             }
-
-            self.global_sf2 = Some(arc_sf2);
-            self.global_sf2_path = Some(sentinel);
-            self.global_sf2_catalog = cat;
+            let cat = Sf2Catalog::from_soundfont(&cached);
+            self.apply_global_sf_loaded(
+                cached,
+                cat,
+                PathBuf::from(EMBEDDED_GENERALUSER_ID),
+                true,
+            );
+        } else {
+            self.spawn_sf_load(SfLoadTarget::Global, SfLoadSource::EmbeddedGeneralUser);
         }
     }
 
@@ -668,39 +924,34 @@ impl RophSynthApp {
         if ch >= NUM_CHANNELS {
             return;
         }
-        if let Some(arc_sf2) = self.get_or_load_embedded_sf() {
-            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
+        if let Some(cached) = self.embedded_sf_cache.as_ref().map(Arc::clone) {
+            if let Some(old_id) = self.sf_active_channel_req[ch].take() {
+                self.sf_active_loads.retain(|(id, _, _)| *id != old_id);
+            }
+            let cat = Sf2Catalog::from_soundfont(&cached);
+            self.apply_channel_sf_loaded(
                 ch,
-                sf2: Some(Arc::clone(&arc_sf2)),
-            });
-            self.channel_custom_sf2[ch] = Some(arc_sf2);
-            self.channel_custom_sf2_path[ch] = Some(PathBuf::from(EMBEDDED_GENERALUSER_ID));
-            self.channel_custom_catalog[ch] = Some(cat);
+                cached,
+                cat,
+                PathBuf::from(EMBEDDED_GENERALUSER_ID),
+                true,
+            );
+        } else {
+            self.spawn_sf_load(SfLoadTarget::Channel(ch), SfLoadSource::EmbeddedGeneralUser);
         }
     }
 
     pub(crate) fn load_channel_custom_sf2(&mut self, ch: usize, path: PathBuf) {
-        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
-            self.log_sf_diagnostics_if_debug(
-                &format!("Ch {} custom {}", ch + 1, path.display()),
-                &arc_sf2,
-            );
-            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-            let _ = self.audio_tx.send(AudioCmd::LoadChannelSf2 {
-                ch,
-                sf2: Some(Arc::clone(&arc_sf2)),
-            });
-            self.channel_custom_sf2[ch] = Some(arc_sf2);
-            self.channel_custom_sf2_path[ch] = Some(path.clone());
-            self.channel_custom_catalog[ch] = Some(cat);
-
-            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
-            self.config.save();
+        if ch >= NUM_CHANNELS {
+            return;
         }
+        self.spawn_sf_load(SfLoadTarget::Channel(ch), SfLoadSource::Path(path));
     }
 
     pub(crate) fn revert_channel_custom_sf2(&mut self, ch: usize) {
+        if let Some(old_id) = self.sf_active_channel_req[ch].take() {
+            self.sf_active_loads.retain(|(id, _, _)| *id != old_id);
+        }
         self.channel_custom_sf2[ch] = None;
         self.channel_custom_sf2_path[ch] = None;
         self.channel_custom_catalog[ch] = None;
@@ -776,6 +1027,11 @@ impl RophSynthApp {
         }
 
         // Clear global SoundFont and explorer state (then reload GeneralUser GS if configured)
+        self.sf_active_global_req = None;
+        self.sf_active_channel_req = [None; NUM_CHANNELS];
+        self.sf_active_explorer_req = None;
+        self.sf_active_loads.clear();
+        self.pending_session_snapshot = false;
         self.global_sf2 = None;
         self.global_sf2_path = None;
         self.global_sf2_catalog = Sf2Catalog::default();
@@ -1149,19 +1405,7 @@ impl RophSynthApp {
     }
 
     pub(crate) fn load_explorer_sf2_from_path(&mut self, path: PathBuf) {
-        if let Some(arc_sf2) = Self::parse_sf_from_path(&path) {
-            let cat = Sf2Catalog::from_soundfont(&arc_sf2);
-            self.explorer_sf2 = Some(Arc::clone(&arc_sf2));
-            self.explorer_sf2_path = Some(path.clone());
-            self.explorer_catalog = cat.clone();
-            self.explorer_selected_bank = *cat.banks.first().unwrap_or(&0);
-            self.explorer_selected_patch = 0;
-            self.explorer_scroll_to_selected_frames = 3;
-            self.sync_audition_synth();
-
-            AppConfig::populate_dir_if_empty(&mut self.config.last_sf2_dir, &path);
-            self.config.save();
-        }
+        self.spawn_sf_load(SfLoadTarget::Explorer, SfLoadSource::Path(path));
     }
 
     pub(crate) fn unload_channel_vsti(&mut self, ch: usize) {
@@ -1999,6 +2243,7 @@ impl RophSynthApp {
 impl eframe::App for RophSynthApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.vst_gui_manager.pump_idle();
+        self.poll_sf_loads();
 
         // Check if the MIDI File Sequencer reached the end of the current song
         let finish_count = self
@@ -2068,6 +2313,7 @@ impl eframe::App for RophSynthApp {
             };
             meter_live(&self.shared.master) || self.shared.channels.iter().any(meter_live)
         };
+        let sf_loading = !self.sf_active_loads.is_empty();
         let ui_active = self.shared.midi_playing.load(Ordering::Relaxed)
             || self.shared.is_recording.load(Ordering::Relaxed)
             || self.shared.active_polyphony.load(Ordering::Relaxed) > 0
@@ -2075,7 +2321,9 @@ impl eframe::App for RophSynthApp {
             || recent_midi
             || has_meter_activity;
 
-        let repaint_delay = if ui_active {
+        let repaint_delay = if sf_loading {
+            std::time::Duration::from_millis(16)
+        } else if ui_active {
             std::time::Duration::from_millis(33)
         } else {
             std::time::Duration::from_millis(250)

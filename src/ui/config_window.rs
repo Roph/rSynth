@@ -1014,6 +1014,23 @@ impl RophSynthApp {
                                             .color(Color32::from_rgb(180, 192, 210)),
                                     );
                                 });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Get new versions, source code and help at ",
+                                        )
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(180, 192, 210)),
+                                    );
+                                    ui.hyperlink_to(
+                                        egui::RichText::new("Github")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(110, 195, 255)),
+                                        "https://github.com/Roph/rSynth",
+                                    );
+                                });
                                 ui.with_layout(
                                     egui::Layout::bottom_up(egui::Align::Center),
                                     |ui| {

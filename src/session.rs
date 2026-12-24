@@ -682,8 +682,16 @@ impl RophSynthApp {
             .to_string();
         self.session_name = Some(stem);
         self.session_path = Some(path.clone());
-        if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
-            self.saved_session_snapshot = Some(canonical_json);
+        if self.sf_active_loads.is_empty() {
+            self.pending_session_snapshot = false;
+            if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+                self.saved_session_snapshot = Some(canonical_json);
+            }
+        } else {
+            self.pending_session_snapshot = true;
+            if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+                self.saved_session_snapshot = Some(canonical_json);
+            }
         }
 
         AppConfig::populate_dir_if_empty(&mut self.config.last_session_dir, &path);
@@ -731,8 +739,16 @@ impl RophSynthApp {
         self.session_path = None;
         self.session_name = Some("Kazenone (Demo)".to_string());
         self.load_midi_at_playlist_index(0, true);
-        if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
-            self.saved_session_snapshot = Some(canonical_json);
+        if self.sf_active_loads.is_empty() {
+            self.pending_session_snapshot = false;
+            if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+                self.saved_session_snapshot = Some(canonical_json);
+            }
+        } else {
+            self.pending_session_snapshot = true;
+            if let Ok(canonical_json) = serde_json::to_string_pretty(&self.capture_session_data()) {
+                self.saved_session_snapshot = Some(canonical_json);
+            }
         }
         self.last_autosave_tick = Instant::now();
     }
