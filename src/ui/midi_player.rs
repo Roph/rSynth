@@ -13,11 +13,12 @@ impl RophSynthApp {
     // ========================================================================
     pub(crate) fn render_midi_player_tab(&mut self, ctx: &egui::Context) {
         self.render_bottom_status_bar(ctx);
+        let pal = self.active_palette();
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(38, 42, 48))
+                    .fill(pal.panel_bg)
                     .inner_margin(egui::Margin::same(5.0)),
             )
             .show(ctx, |ui| {
@@ -55,9 +56,9 @@ impl RophSynthApp {
                 // LEFT PANEL: SONG INFO, TRANSPORT, SCRUBBER & VOLUME / TEMPO / KEY
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(138, 143, 152))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(65, 70, 80)))
-                        .rounding(Rounding::same(3.0))
+                        .fill(pal.strip_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.strip_border))
+                        .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 5.0))
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(left_w - 14.0, top_h - 12.0));
@@ -88,9 +89,9 @@ impl RophSynthApp {
                                 let lcd_w =
                                     (ui.available_width() - midi_out_btn_w - item_sp).max(120.0);
                                 egui::Frame::none()
-                                    .fill(Color32::from_rgb(12, 42, 54))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 86, 102)))
-                                    .rounding(Rounding::same(2.0))
+                                    .fill(pal.lcd_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(3.0))
                                     .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                     .show(ui, |ui| {
                                         let inner_w = (lcd_w - 14.0).max(96.0);
@@ -109,7 +110,7 @@ impl RophSynthApp {
                                             format_mm_ss(pos_sec),
                                             format_mm_ss(dur_sec)
                                         );
-                                        let bpm_col = Color32::from_rgb(170, 240, 250);
+                                        let bpm_col = pal.lcd_text;
                                         let bpm_galley = ui.painter().layout_no_wrap(
                                             bpm_txt,
                                             FontId::monospace(10.5),
@@ -416,7 +417,7 @@ impl RophSynthApp {
                                                 egui::RichText::new(lbl)
                                                     .size(10.5)
                                                     .strong()
-                                                    .color(Color32::from_rgb(24, 28, 34)),
+                                                    .color(pal.strip_text),
                                             ),
                                         );
                                         egui::Frame::none()
@@ -524,9 +525,9 @@ impl RophSynthApp {
                 // RIGHT PANEL: PLAYLIST MANAGER (FULLY VISIBLE SIDE-BY-SIDE)
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(138, 143, 152))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(65, 70, 80)))
-                        .rounding(Rounding::same(3.0))
+                        .fill(pal.strip_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.strip_border))
+                        .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 5.0))
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(right_w - 14.0, top_h - 12.0));
@@ -538,7 +539,7 @@ impl RophSynthApp {
                                     egui::RichText::new("PLAYLIST")
                                         .size(11.0)
                                         .strong()
-                                        .color(Color32::from_rgb(22, 26, 32)),
+                                        .color(pal.strip_text),
                                 );
 
                                 ui.with_layout(

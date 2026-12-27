@@ -206,6 +206,536 @@ pub(crate) struct EqPresetData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SimpleDelayPresetData {
+    pub(crate) delay_ms: f32,
+    pub(crate) delay_feedback: f32,
+    pub(crate) delay_wet: f32,
+}
+impl Default for SimpleDelayPresetData {
+    fn default() -> Self {
+        Self {
+            delay_ms: 375.0,
+            delay_feedback: 0.33,
+            delay_wet: 0.33,
+        }
+    }
+}
+impl SimpleDelayPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            delay_ms: bits_to_f32(ef.delay_ms.load(Ordering::Relaxed)),
+            delay_feedback: bits_to_f32(ef.delay_feedback.load(Ordering::Relaxed)),
+            delay_wet: bits_to_f32(ef.delay_wet.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.delay_ms.store(f32_to_bits(self.delay_ms.clamp(1.0, 2000.0)), Ordering::Relaxed);
+        ef.delay_feedback.store(f32_to_bits(self.delay_feedback.clamp(0.0, 0.95)), Ordering::Relaxed);
+        ef.delay_wet.store(f32_to_bits(self.delay_wet.clamp(0.0, 1.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FourTapDelayPresetData {
+    pub(crate) tap_delay_ms: [f32; 4],
+    pub(crate) tap_mix: [f32; 4],
+    pub(crate) tap_feedback: f32,
+    pub(crate) tap_wet: f32,
+}
+impl Default for FourTapDelayPresetData {
+    fn default() -> Self {
+        Self {
+            tap_delay_ms: [0.0, 333.0, 666.0, 999.0],
+            tap_mix: [1.0, 0.66, 0.33, 0.15],
+            tap_feedback: 0.33,
+            tap_wet: 1.0,
+        }
+    }
+}
+impl FourTapDelayPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            tap_delay_ms: std::array::from_fn(|t| bits_to_f32(ef.tap_delay_ms[t].load(Ordering::Relaxed))),
+            tap_mix: std::array::from_fn(|t| bits_to_f32(ef.tap_mix[t].load(Ordering::Relaxed))),
+            tap_feedback: bits_to_f32(ef.tap_feedback.load(Ordering::Relaxed)),
+            tap_wet: bits_to_f32(ef.tap_wet.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        for t in 0..4 {
+            ef.tap_delay_ms[t].store(f32_to_bits(self.tap_delay_ms[t].clamp(0.0, 2000.0)), Ordering::Relaxed);
+            ef.tap_mix[t].store(f32_to_bits(self.tap_mix[t].clamp(0.0, 1.0)), Ordering::Relaxed);
+        }
+        ef.tap_feedback.store(f32_to_bits(self.tap_feedback.clamp(0.0, 0.95)), Ordering::Relaxed);
+        ef.tap_wet.store(f32_to_bits(self.tap_wet.clamp(0.0, 1.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct CompressorPresetData {
+    pub(crate) comp_threshold_db: f32,
+    pub(crate) comp_ratio: f32,
+    pub(crate) comp_release_ms: f32,
+    pub(crate) comp_output_db: f32,
+}
+impl Default for CompressorPresetData {
+    fn default() -> Self {
+        Self {
+            comp_threshold_db: -20.0,
+            comp_ratio: 2.0,
+            comp_release_ms: 100.0,
+            comp_output_db: 0.0,
+        }
+    }
+}
+impl CompressorPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            comp_threshold_db: bits_to_f32(ef.comp_threshold_db.load(Ordering::Relaxed)),
+            comp_ratio: bits_to_f32(ef.comp_ratio.load(Ordering::Relaxed)),
+            comp_release_ms: bits_to_f32(ef.comp_release_ms.load(Ordering::Relaxed)),
+            comp_output_db: bits_to_f32(ef.comp_output_db.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.comp_threshold_db.store(f32_to_bits(self.comp_threshold_db.clamp(-60.0, 0.0)), Ordering::Relaxed);
+        ef.comp_ratio.store(f32_to_bits(self.comp_ratio.clamp(1.0, 20.0)), Ordering::Relaxed);
+        ef.comp_release_ms.store(f32_to_bits(self.comp_release_ms.clamp(10.0, 1000.0)), Ordering::Relaxed);
+        ef.comp_output_db.store(f32_to_bits(self.comp_output_db.clamp(-12.0, 24.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ChorusPresetData {
+    pub(crate) chorus_delay_ms: f32,
+    pub(crate) chorus_speed_hz: f32,
+    pub(crate) chorus_width_ms: f32,
+    pub(crate) chorus_depth: f32,
+    pub(crate) chorus_wave: u32,
+    pub(crate) chorus_count: u32,
+    pub(crate) chorus_in_gain: f32,
+    pub(crate) chorus_out_gain: f32,
+}
+impl Default for ChorusPresetData {
+    fn default() -> Self {
+        Self {
+            chorus_delay_ms: 1.69,
+            chorus_speed_hz: 0.10,
+            chorus_width_ms: 7.00,
+            chorus_depth: 0.70,
+            chorus_wave: 0,
+            chorus_count: 4,
+            chorus_in_gain: 0.75,
+            chorus_out_gain: 0.65,
+        }
+    }
+}
+impl ChorusPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            chorus_delay_ms: bits_to_f32(ef.chorus_delay_ms.load(Ordering::Relaxed)),
+            chorus_speed_hz: bits_to_f32(ef.chorus_speed_hz.load(Ordering::Relaxed)),
+            chorus_width_ms: bits_to_f32(ef.chorus_width_ms.load(Ordering::Relaxed)),
+            chorus_depth: bits_to_f32(ef.chorus_depth.load(Ordering::Relaxed)),
+            chorus_wave: ef.chorus_wave.load(Ordering::Relaxed),
+            chorus_count: ef.chorus_count.load(Ordering::Relaxed),
+            chorus_in_gain: bits_to_f32(ef.chorus_in_gain.load(Ordering::Relaxed)),
+            chorus_out_gain: bits_to_f32(ef.chorus_out_gain.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.chorus_delay_ms.store(f32_to_bits(self.chorus_delay_ms.clamp(0.5, 20.0)), Ordering::Relaxed);
+        ef.chorus_speed_hz.store(f32_to_bits(self.chorus_speed_hz.clamp(0.05, 5.0)), Ordering::Relaxed);
+        ef.chorus_width_ms.store(f32_to_bits(self.chorus_width_ms.clamp(0.0, 20.0)), Ordering::Relaxed);
+        ef.chorus_depth.store(f32_to_bits(self.chorus_depth.clamp(0.0, 1.0)), Ordering::Relaxed);
+        ef.chorus_wave.store(self.chorus_wave.min(1), Ordering::Relaxed);
+        ef.chorus_count.store(self.chorus_count.clamp(1, 7), Ordering::Relaxed);
+        ef.chorus_in_gain.store(f32_to_bits(self.chorus_in_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+        ef.chorus_out_gain.store(f32_to_bits(self.chorus_out_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FlangerPresetData {
+    pub(crate) flanger_delay_ms: f32,
+    pub(crate) flanger_speed_hz: f32,
+    pub(crate) flanger_width_ms: f32,
+    pub(crate) flanger_depth: f32,
+    pub(crate) flanger_feedback: f32,
+    pub(crate) flanger_wave: u32,
+    pub(crate) flanger_in_gain: f32,
+    pub(crate) flanger_out_gain: f32,
+}
+impl Default for FlangerPresetData {
+    fn default() -> Self {
+        Self {
+            flanger_delay_ms: 1.24,
+            flanger_speed_hz: 0.10,
+            flanger_width_ms: 6.98,
+            flanger_depth: 0.70,
+            flanger_feedback: 0.75,
+            flanger_wave: 0,
+            flanger_in_gain: 1.0,
+            flanger_out_gain: 0.50,
+        }
+    }
+}
+impl FlangerPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            flanger_delay_ms: bits_to_f32(ef.flanger_delay_ms.load(Ordering::Relaxed)),
+            flanger_speed_hz: bits_to_f32(ef.flanger_speed_hz.load(Ordering::Relaxed)),
+            flanger_width_ms: bits_to_f32(ef.flanger_width_ms.load(Ordering::Relaxed)),
+            flanger_depth: bits_to_f32(ef.flanger_depth.load(Ordering::Relaxed)),
+            flanger_feedback: bits_to_f32(ef.flanger_feedback.load(Ordering::Relaxed)),
+            flanger_wave: ef.flanger_wave.load(Ordering::Relaxed),
+            flanger_in_gain: bits_to_f32(ef.flanger_in_gain.load(Ordering::Relaxed)),
+            flanger_out_gain: bits_to_f32(ef.flanger_out_gain.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.flanger_delay_ms.store(f32_to_bits(self.flanger_delay_ms.clamp(0.1, 15.0)), Ordering::Relaxed);
+        ef.flanger_speed_hz.store(f32_to_bits(self.flanger_speed_hz.clamp(0.05, 5.0)), Ordering::Relaxed);
+        ef.flanger_width_ms.store(f32_to_bits(self.flanger_width_ms.clamp(0.0, 15.0)), Ordering::Relaxed);
+        ef.flanger_depth.store(f32_to_bits(self.flanger_depth.clamp(0.0, 1.0)), Ordering::Relaxed);
+        ef.flanger_feedback.store(f32_to_bits(self.flanger_feedback.clamp(-0.95, 0.95)), Ordering::Relaxed);
+        ef.flanger_wave.store(self.flanger_wave.min(1), Ordering::Relaxed);
+        ef.flanger_in_gain.store(f32_to_bits(self.flanger_in_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+        ef.flanger_out_gain.store(f32_to_bits(self.flanger_out_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PhaserPresetData {
+    pub(crate) phaser_delay_ms: f32,
+    pub(crate) phaser_speed_hz: f32,
+    pub(crate) phaser_width_ms: f32,
+    pub(crate) phaser_depth: f32,
+    pub(crate) phaser_feedback: f32,
+    pub(crate) phaser_wave: u32,
+    pub(crate) phaser_in_gain: f32,
+    pub(crate) phaser_out_gain: f32,
+}
+impl Default for PhaserPresetData {
+    fn default() -> Self {
+        Self {
+            phaser_delay_ms: 1.60,
+            phaser_speed_hz: 0.15,
+            phaser_width_ms: 1.60,
+            phaser_depth: 0.50,
+            phaser_feedback: 0.20,
+            phaser_wave: 0,
+            phaser_in_gain: 0.50,
+            phaser_out_gain: 1.00,
+        }
+    }
+}
+impl PhaserPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            phaser_delay_ms: bits_to_f32(ef.phaser_delay_ms.load(Ordering::Relaxed)),
+            phaser_speed_hz: bits_to_f32(ef.phaser_speed_hz.load(Ordering::Relaxed)),
+            phaser_width_ms: bits_to_f32(ef.phaser_width_ms.load(Ordering::Relaxed)),
+            phaser_depth: bits_to_f32(ef.phaser_depth.load(Ordering::Relaxed)),
+            phaser_feedback: bits_to_f32(ef.phaser_feedback.load(Ordering::Relaxed)),
+            phaser_wave: ef.phaser_wave.load(Ordering::Relaxed),
+            phaser_in_gain: bits_to_f32(ef.phaser_in_gain.load(Ordering::Relaxed)),
+            phaser_out_gain: bits_to_f32(ef.phaser_out_gain.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.phaser_delay_ms.store(f32_to_bits(self.phaser_delay_ms.clamp(0.1, 10.0)), Ordering::Relaxed);
+        ef.phaser_speed_hz.store(f32_to_bits(self.phaser_speed_hz.clamp(0.05, 5.0)), Ordering::Relaxed);
+        ef.phaser_width_ms.store(f32_to_bits(self.phaser_width_ms.clamp(0.0, 10.0)), Ordering::Relaxed);
+        ef.phaser_depth.store(f32_to_bits(self.phaser_depth.clamp(0.0, 1.0)), Ordering::Relaxed);
+        ef.phaser_feedback.store(f32_to_bits(self.phaser_feedback.clamp(-0.95, 0.95)), Ordering::Relaxed);
+        ef.phaser_wave.store(self.phaser_wave.min(1), Ordering::Relaxed);
+        ef.phaser_in_gain.store(f32_to_bits(self.phaser_in_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+        ef.phaser_out_gain.store(f32_to_bits(self.phaser_out_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DistortionPresetData {
+    pub(crate) dist_level_db: f32,
+    pub(crate) dist_threshold_db: f32,
+    pub(crate) dist_gate_db: f32,
+    pub(crate) dist_hi_hz: f32,
+    pub(crate) dist_lo_hz: f32,
+    pub(crate) dist_in_gain: f32,
+    pub(crate) dist_out_gain: f32,
+}
+impl Default for DistortionPresetData {
+    fn default() -> Self {
+        Self {
+            dist_level_db: 20.0,
+            dist_threshold_db: -18.06,
+            dist_gate_db: -24.29,
+            dist_hi_hz: 3000.0,
+            dist_lo_hz: 800.0,
+            dist_in_gain: 1.00,
+            dist_out_gain: 1.35,
+        }
+    }
+}
+impl DistortionPresetData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            dist_level_db: bits_to_f32(ef.dist_level_db.load(Ordering::Relaxed)),
+            dist_threshold_db: bits_to_f32(ef.dist_threshold_db.load(Ordering::Relaxed)),
+            dist_gate_db: bits_to_f32(ef.dist_gate_db.load(Ordering::Relaxed)),
+            dist_hi_hz: bits_to_f32(ef.dist_hi_hz.load(Ordering::Relaxed)),
+            dist_lo_hz: bits_to_f32(ef.dist_lo_hz.load(Ordering::Relaxed)),
+            dist_in_gain: bits_to_f32(ef.dist_in_gain.load(Ordering::Relaxed)),
+            dist_out_gain: bits_to_f32(ef.dist_out_gain.load(Ordering::Relaxed)),
+        }
+    }
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.dist_level_db.store(f32_to_bits(self.dist_level_db.clamp(0.0, 36.0)), Ordering::Relaxed);
+        ef.dist_threshold_db.store(f32_to_bits(self.dist_threshold_db.clamp(-40.0, 0.0)), Ordering::Relaxed);
+        ef.dist_gate_db.store(f32_to_bits(self.dist_gate_db.clamp(-80.0, 0.0)), Ordering::Relaxed);
+        ef.dist_hi_hz.store(f32_to_bits(self.dist_hi_hz.clamp(300.0, 18000.0)), Ordering::Relaxed);
+        ef.dist_lo_hz.store(f32_to_bits(self.dist_lo_hz.clamp(20.0, 2000.0)), Ordering::Relaxed);
+        ef.dist_in_gain.store(f32_to_bits(self.dist_in_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+        ef.dist_out_gain.store(f32_to_bits(self.dist_out_gain.clamp(0.0, 2.0)), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ExtraFxSessionData {
+    // Simple Delay
+    pub(crate) delay_enabled: bool,
+    pub(crate) delay_ms: f32,
+    pub(crate) delay_feedback: f32,
+    pub(crate) delay_wet: f32,
+    // 4-Tap Delay
+    pub(crate) tap_enabled: bool,
+    pub(crate) tap_delay_ms: [f32; 4],
+    pub(crate) tap_mix: [f32; 4],
+    pub(crate) tap_feedback: f32,
+    pub(crate) tap_wet: f32,
+    // Compressor
+    pub(crate) comp_enabled: bool,
+    pub(crate) comp_threshold_db: f32,
+    pub(crate) comp_ratio: f32,
+    pub(crate) comp_release_ms: f32,
+    pub(crate) comp_output_db: f32,
+    // Flanger
+    pub(crate) flanger_enabled: bool,
+    pub(crate) flanger_delay_ms: f32,
+    pub(crate) flanger_speed_hz: f32,
+    pub(crate) flanger_width_ms: f32,
+    pub(crate) flanger_depth: f32,
+    pub(crate) flanger_feedback: f32,
+    pub(crate) flanger_wave: u32,
+    pub(crate) flanger_in_gain: f32,
+    pub(crate) flanger_out_gain: f32,
+    // Chorus
+    pub(crate) chorus_enabled: bool,
+    pub(crate) chorus_delay_ms: f32,
+    pub(crate) chorus_speed_hz: f32,
+    pub(crate) chorus_width_ms: f32,
+    pub(crate) chorus_depth: f32,
+    pub(crate) chorus_wave: u32,
+    pub(crate) chorus_count: u32,
+    pub(crate) chorus_in_gain: f32,
+    pub(crate) chorus_out_gain: f32,
+    // Phaser
+    pub(crate) phaser_enabled: bool,
+    pub(crate) phaser_delay_ms: f32,
+    pub(crate) phaser_speed_hz: f32,
+    pub(crate) phaser_width_ms: f32,
+    pub(crate) phaser_depth: f32,
+    pub(crate) phaser_feedback: f32,
+    pub(crate) phaser_wave: u32,
+    pub(crate) phaser_in_gain: f32,
+    pub(crate) phaser_out_gain: f32,
+    // Distortion
+    pub(crate) dist_enabled: bool,
+    pub(crate) dist_level_db: f32,
+    pub(crate) dist_threshold_db: f32,
+    pub(crate) dist_gate_db: f32,
+    pub(crate) dist_hi_hz: f32,
+    pub(crate) dist_lo_hz: f32,
+    pub(crate) dist_in_gain: f32,
+    pub(crate) dist_out_gain: f32,
+}
+
+impl Default for ExtraFxSessionData {
+    fn default() -> Self {
+        Self {
+            delay_enabled: false,
+            delay_ms: 375.0,
+            delay_feedback: 0.33,
+            delay_wet: 0.33,
+            tap_enabled: false,
+            tap_delay_ms: [0.0, 333.0, 666.0, 999.0],
+            tap_mix: [1.0, 0.66, 0.33, 0.15],
+            tap_feedback: 0.33,
+            tap_wet: 1.0,
+            comp_enabled: false,
+            comp_threshold_db: -20.0,
+            comp_ratio: 2.0,
+            comp_release_ms: 100.0,
+            comp_output_db: 0.0,
+            flanger_enabled: false,
+            flanger_delay_ms: 1.24,
+            flanger_speed_hz: 0.10,
+            flanger_width_ms: 6.98,
+            flanger_depth: 0.70,
+            flanger_feedback: 0.75,
+            flanger_wave: 0,
+            flanger_in_gain: 1.0,
+            flanger_out_gain: 0.50,
+            chorus_enabled: false,
+            chorus_delay_ms: 1.69,
+            chorus_speed_hz: 0.10,
+            chorus_width_ms: 7.00,
+            chorus_depth: 0.70,
+            chorus_wave: 0,
+            chorus_count: 4,
+            chorus_in_gain: 0.75,
+            chorus_out_gain: 0.65,
+            phaser_enabled: false,
+            phaser_delay_ms: 1.60,
+            phaser_speed_hz: 0.15,
+            phaser_width_ms: 1.60,
+            phaser_depth: 0.50,
+            phaser_feedback: 0.20,
+            phaser_wave: 0,
+            phaser_in_gain: 0.50,
+            phaser_out_gain: 1.00,
+            dist_enabled: false,
+            dist_level_db: 20.0,
+            dist_threshold_db: -18.06,
+            dist_gate_db: -24.29,
+            dist_hi_hz: 3000.0,
+            dist_lo_hz: 800.0,
+            dist_in_gain: 1.00,
+            dist_out_gain: 1.35,
+        }
+    }
+}
+
+impl ExtraFxSessionData {
+    pub(crate) fn from_atomics(ef: &ExtraFxAtomics) -> Self {
+        Self {
+            delay_enabled: ef.delay_enabled.load(Ordering::Relaxed),
+            delay_ms: bits_to_f32(ef.delay_ms.load(Ordering::Relaxed)),
+            delay_feedback: bits_to_f32(ef.delay_feedback.load(Ordering::Relaxed)),
+            delay_wet: bits_to_f32(ef.delay_wet.load(Ordering::Relaxed)),
+            tap_enabled: ef.tap_enabled.load(Ordering::Relaxed),
+            tap_delay_ms: std::array::from_fn(|t| bits_to_f32(ef.tap_delay_ms[t].load(Ordering::Relaxed))),
+            tap_mix: std::array::from_fn(|t| bits_to_f32(ef.tap_mix[t].load(Ordering::Relaxed))),
+            tap_feedback: bits_to_f32(ef.tap_feedback.load(Ordering::Relaxed)),
+            tap_wet: bits_to_f32(ef.tap_wet.load(Ordering::Relaxed)),
+            comp_enabled: ef.comp_enabled.load(Ordering::Relaxed),
+            comp_threshold_db: bits_to_f32(ef.comp_threshold_db.load(Ordering::Relaxed)),
+            comp_ratio: bits_to_f32(ef.comp_ratio.load(Ordering::Relaxed)),
+            comp_release_ms: bits_to_f32(ef.comp_release_ms.load(Ordering::Relaxed)),
+            comp_output_db: bits_to_f32(ef.comp_output_db.load(Ordering::Relaxed)),
+            flanger_enabled: ef.flanger_enabled.load(Ordering::Relaxed),
+            flanger_delay_ms: bits_to_f32(ef.flanger_delay_ms.load(Ordering::Relaxed)),
+            flanger_speed_hz: bits_to_f32(ef.flanger_speed_hz.load(Ordering::Relaxed)),
+            flanger_width_ms: bits_to_f32(ef.flanger_width_ms.load(Ordering::Relaxed)),
+            flanger_depth: bits_to_f32(ef.flanger_depth.load(Ordering::Relaxed)),
+            flanger_feedback: bits_to_f32(ef.flanger_feedback.load(Ordering::Relaxed)),
+            flanger_wave: ef.flanger_wave.load(Ordering::Relaxed),
+            flanger_in_gain: bits_to_f32(ef.flanger_in_gain.load(Ordering::Relaxed)),
+            flanger_out_gain: bits_to_f32(ef.flanger_out_gain.load(Ordering::Relaxed)),
+            chorus_enabled: ef.chorus_enabled.load(Ordering::Relaxed),
+            chorus_delay_ms: bits_to_f32(ef.chorus_delay_ms.load(Ordering::Relaxed)),
+            chorus_speed_hz: bits_to_f32(ef.chorus_speed_hz.load(Ordering::Relaxed)),
+            chorus_width_ms: bits_to_f32(ef.chorus_width_ms.load(Ordering::Relaxed)),
+            chorus_depth: bits_to_f32(ef.chorus_depth.load(Ordering::Relaxed)),
+            chorus_wave: ef.chorus_wave.load(Ordering::Relaxed),
+            chorus_count: ef.chorus_count.load(Ordering::Relaxed),
+            chorus_in_gain: bits_to_f32(ef.chorus_in_gain.load(Ordering::Relaxed)),
+            chorus_out_gain: bits_to_f32(ef.chorus_out_gain.load(Ordering::Relaxed)),
+            phaser_enabled: ef.phaser_enabled.load(Ordering::Relaxed),
+            phaser_delay_ms: bits_to_f32(ef.phaser_delay_ms.load(Ordering::Relaxed)),
+            phaser_speed_hz: bits_to_f32(ef.phaser_speed_hz.load(Ordering::Relaxed)),
+            phaser_width_ms: bits_to_f32(ef.phaser_width_ms.load(Ordering::Relaxed)),
+            phaser_depth: bits_to_f32(ef.phaser_depth.load(Ordering::Relaxed)),
+            phaser_feedback: bits_to_f32(ef.phaser_feedback.load(Ordering::Relaxed)),
+            phaser_wave: ef.phaser_wave.load(Ordering::Relaxed),
+            phaser_in_gain: bits_to_f32(ef.phaser_in_gain.load(Ordering::Relaxed)),
+            phaser_out_gain: bits_to_f32(ef.phaser_out_gain.load(Ordering::Relaxed)),
+            dist_enabled: ef.dist_enabled.load(Ordering::Relaxed),
+            dist_level_db: bits_to_f32(ef.dist_level_db.load(Ordering::Relaxed)),
+            dist_threshold_db: bits_to_f32(ef.dist_threshold_db.load(Ordering::Relaxed)),
+            dist_gate_db: bits_to_f32(ef.dist_gate_db.load(Ordering::Relaxed)),
+            dist_hi_hz: bits_to_f32(ef.dist_hi_hz.load(Ordering::Relaxed)),
+            dist_lo_hz: bits_to_f32(ef.dist_lo_hz.load(Ordering::Relaxed)),
+            dist_in_gain: bits_to_f32(ef.dist_in_gain.load(Ordering::Relaxed)),
+            dist_out_gain: bits_to_f32(ef.dist_out_gain.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub(crate) fn apply_to_atomics(&self, ef: &ExtraFxAtomics) {
+        ef.delay_enabled.store(self.delay_enabled, Ordering::Relaxed);
+        ef.delay_ms.store(f32_to_bits(self.delay_ms), Ordering::Relaxed);
+        ef.delay_feedback.store(f32_to_bits(self.delay_feedback), Ordering::Relaxed);
+        ef.delay_wet.store(f32_to_bits(self.delay_wet), Ordering::Relaxed);
+        ef.tap_enabled.store(self.tap_enabled, Ordering::Relaxed);
+        for t in 0..4 {
+            ef.tap_delay_ms[t].store(f32_to_bits(self.tap_delay_ms[t]), Ordering::Relaxed);
+            ef.tap_mix[t].store(f32_to_bits(self.tap_mix[t]), Ordering::Relaxed);
+        }
+        ef.tap_feedback.store(f32_to_bits(self.tap_feedback), Ordering::Relaxed);
+        ef.tap_wet.store(f32_to_bits(self.tap_wet), Ordering::Relaxed);
+        ef.comp_enabled.store(self.comp_enabled, Ordering::Relaxed);
+        ef.comp_threshold_db.store(f32_to_bits(self.comp_threshold_db), Ordering::Relaxed);
+        ef.comp_ratio.store(f32_to_bits(self.comp_ratio), Ordering::Relaxed);
+        ef.comp_release_ms.store(f32_to_bits(self.comp_release_ms), Ordering::Relaxed);
+        ef.comp_output_db.store(f32_to_bits(self.comp_output_db), Ordering::Relaxed);
+        ef.flanger_enabled.store(self.flanger_enabled, Ordering::Relaxed);
+        ef.flanger_delay_ms.store(f32_to_bits(self.flanger_delay_ms), Ordering::Relaxed);
+        ef.flanger_speed_hz.store(f32_to_bits(self.flanger_speed_hz), Ordering::Relaxed);
+        ef.flanger_width_ms.store(f32_to_bits(self.flanger_width_ms), Ordering::Relaxed);
+        ef.flanger_depth.store(f32_to_bits(self.flanger_depth), Ordering::Relaxed);
+        ef.flanger_feedback.store(f32_to_bits(self.flanger_feedback), Ordering::Relaxed);
+        ef.flanger_wave.store(self.flanger_wave, Ordering::Relaxed);
+        ef.flanger_in_gain.store(f32_to_bits(self.flanger_in_gain), Ordering::Relaxed);
+        ef.flanger_out_gain.store(f32_to_bits(self.flanger_out_gain), Ordering::Relaxed);
+        ef.chorus_enabled.store(self.chorus_enabled, Ordering::Relaxed);
+        ef.chorus_delay_ms.store(f32_to_bits(self.chorus_delay_ms), Ordering::Relaxed);
+        ef.chorus_speed_hz.store(f32_to_bits(self.chorus_speed_hz), Ordering::Relaxed);
+        ef.chorus_width_ms.store(f32_to_bits(self.chorus_width_ms), Ordering::Relaxed);
+        ef.chorus_depth.store(f32_to_bits(self.chorus_depth), Ordering::Relaxed);
+        ef.chorus_wave.store(self.chorus_wave, Ordering::Relaxed);
+        ef.chorus_count.store(self.chorus_count, Ordering::Relaxed);
+        ef.chorus_in_gain.store(f32_to_bits(self.chorus_in_gain), Ordering::Relaxed);
+        ef.chorus_out_gain.store(f32_to_bits(self.chorus_out_gain), Ordering::Relaxed);
+        ef.phaser_enabled.store(self.phaser_enabled, Ordering::Relaxed);
+        ef.phaser_delay_ms.store(f32_to_bits(self.phaser_delay_ms), Ordering::Relaxed);
+        ef.phaser_speed_hz.store(f32_to_bits(self.phaser_speed_hz), Ordering::Relaxed);
+        ef.phaser_width_ms.store(f32_to_bits(self.phaser_width_ms), Ordering::Relaxed);
+        ef.phaser_depth.store(f32_to_bits(self.phaser_depth), Ordering::Relaxed);
+        ef.phaser_feedback.store(f32_to_bits(self.phaser_feedback), Ordering::Relaxed);
+        ef.phaser_wave.store(self.phaser_wave, Ordering::Relaxed);
+        ef.phaser_in_gain.store(f32_to_bits(self.phaser_in_gain), Ordering::Relaxed);
+        ef.phaser_out_gain.store(f32_to_bits(self.phaser_out_gain), Ordering::Relaxed);
+        ef.dist_enabled.store(self.dist_enabled, Ordering::Relaxed);
+        ef.dist_level_db.store(f32_to_bits(self.dist_level_db), Ordering::Relaxed);
+        ef.dist_threshold_db.store(f32_to_bits(self.dist_threshold_db), Ordering::Relaxed);
+        ef.dist_gate_db.store(f32_to_bits(self.dist_gate_db), Ordering::Relaxed);
+        ef.dist_hi_hz.store(f32_to_bits(self.dist_hi_hz), Ordering::Relaxed);
+        ef.dist_lo_hz.store(f32_to_bits(self.dist_lo_hz), Ordering::Relaxed);
+        ef.dist_in_gain.store(f32_to_bits(self.dist_in_gain), Ordering::Relaxed);
+        ef.dist_out_gain.store(f32_to_bits(self.dist_out_gain), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChannelSessionData {
     pub(crate) fader_l_db: f32,
     pub(crate) fader_r_db: f32,
@@ -236,6 +766,12 @@ pub(crate) struct ChannelSessionData {
     #[serde(default = "default_eq_bands")]
     pub(crate) eq_bands_db: Vec<f32>,
     #[serde(default)]
+    pub(crate) extra_fx: ExtraFxSessionData,
+    #[serde(default = "default_fx_order")]
+    pub(crate) fx_order: Vec<u8>,
+    #[serde(default)]
+    pub(crate) scratchpad: String,
+    #[serde(default)]
     pub(crate) custom_sf2_path: Option<String>,
     #[serde(default)]
     pub(crate) locked_preset: Option<(u16, u8)>,
@@ -243,6 +779,10 @@ pub(crate) struct ChannelSessionData {
     pub(crate) vsti_slot: Option<VstSlotSessionData>,
     #[serde(default)]
     pub(crate) vst_slots: Vec<VstSlotSessionData>,
+}
+
+fn default_fx_order() -> Vec<u8> {
+    DEFAULT_FX_ORDER.to_vec()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +878,9 @@ impl RophSynthApp {
                     eq_enabled: c.eq_enabled.load(Ordering::Relaxed),
                     eq_preamp_db: bits_to_f32(c.eq_preamp_db.load(Ordering::Relaxed)),
                     eq_bands_db,
+                    extra_fx: ExtraFxSessionData::from_atomics(&c.extra_fx),
+                    fx_order: unpack_fx_order(c.fx_order_bits.load(Ordering::Relaxed)).to_vec(),
+                    scratchpad: self.channel_scratchpads[ch].clone(),
                     custom_sf2_path: self.channel_custom_sf2_path[ch]
                         .as_ref()
                         .map(|p| p.to_string_lossy().to_string()),
@@ -552,6 +1095,12 @@ impl RophSynthApp {
                 let g = ch_data.eq_bands_db.get(b).copied().unwrap_or(0.0);
                 c.eq_bands_db[b].store(f32_to_bits(g), Ordering::Relaxed);
             }
+            ch_data.extra_fx.apply_to_atomics(&c.extra_fx);
+            c.fx_order_bits.store(
+                pack_fx_order(normalize_fx_order_slice(&ch_data.fx_order)),
+                Ordering::Relaxed,
+            );
+            self.channel_scratchpads[ch] = ch_data.scratchpad.clone();
 
             if let Some(c_sf2_str) = &ch_data.custom_sf2_path {
                 if c_sf2_str == EMBEDDED_GENERALUSER_ID {

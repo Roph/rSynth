@@ -52,6 +52,7 @@ pub(crate) enum ParsedMidiPayload {
 #[derive(Debug, Clone)]
 pub(crate) struct TimedMidiEvent {
     pub(crate) time_sec: f64,
+    #[allow(dead_code)]
     pub(crate) tick: u64,
     pub(crate) payload: ParsedMidiPayload,
 }
@@ -59,9 +60,11 @@ pub(crate) struct TimedMidiEvent {
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedMidiSong {
     pub(crate) file_name: String,
+    #[allow(dead_code)]
     pub(crate) file_path: PathBuf,
     pub(crate) duration_sec: f64,
     pub(crate) initial_bpm: f32,
+    #[allow(dead_code)]
     pub(crate) ticks_per_beat: u32,
     pub(crate) events: Vec<TimedMidiEvent>,
 }
@@ -950,6 +953,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) debug_watch_ch: Option<(usize, u8, u8, u32)>,
     pub(crate) reverbs: [StereoReverb; NUM_CHANNELS],
     pub(crate) eqs: [StereoGraphicEq12; NUM_CHANNELS],
+    pub(crate) extra_fx: [ChannelExtraFx; NUM_CHANNELS],
     pub(crate) channel_vsti: [Option<TrackVstSlot>; NUM_CHANNELS],
     pub(crate) channel_vsts: [Vec<TrackVstSlot>; NUM_CHANNELS],
     pub(crate) master_vsts: Vec<TrackVstSlot>,
@@ -1090,6 +1094,9 @@ impl AudioThreadDsp {
         self.rebuild_all_channel_synths_quiet(shared_audio);
         self.rebuild_audition_synth();
         self.reverbs = std::array::from_fn(|_| StereoReverb::new(sr_hz));
+        for fx in &mut self.extra_fx {
+            fx.clear_all();
+        }
         self.ch_l.fill(0.0);
         self.ch_r.fill(0.0);
         self.aud_l.fill(0.0);
@@ -1487,6 +1494,7 @@ impl AudioThreadDsp {
         }
         self.sample_rate = new_sr;
         self.reverbs = std::array::from_fn(|_| StereoReverb::new(new_sr));
+        self.extra_fx = std::array::from_fn(|_| ChannelExtraFx::new(new_sr));
         for eq in &mut self.eqs {
             eq.sample_rate = new_sr;
             eq.last_gains_db = [f32::NAN; 12];
@@ -2217,9 +2225,13 @@ impl AudioThreadDsp {
             let debug_watching = self
                 .debug_watch_ch
                 .is_some_and(|(w_ch, _, _, rem)| w_ch == ch && rem > 0);
+            let fx_on = c_atom.fx_enabled.load(Ordering::Relaxed);
             if synth_idle
                 && self.reverbs[ch].is_silent
                 && self.channel_vsts[ch].is_empty()
+                && !(fx_on
+                    && (c_atom.extra_fx.any_delay_comp_active()
+                        || c_atom.extra_fx.any_mod_drive_active()))
                 && !debug_watching
             {
                 c_atom.update_peaks(0.0, 0.0, 0.0, 0.0, false, false);
@@ -2275,42 +2287,267 @@ impl AudioThreadDsp {
             let inst_rms_l = (inst_sq_l * inv_frames).sqrt();
             let inst_rms_r = (inst_sq_r * inv_frames).sqrt();
 
-            if c_atom.fx_enabled.load(Ordering::Relaxed) {
-                for slot in &mut self.channel_vsts[ch] {
-                    slot.process(&mut self.ch_l[..frames], &mut self.ch_r[..frames]);
-                }
-                if c_atom.eq_enabled.load(Ordering::Relaxed) {
-                    let preamp_db = bits_to_f32(c_atom.eq_preamp_db.load(Ordering::Relaxed));
-                    let mut band_gains = [0.0_f32; 12];
-                    for b in 0..12 {
-                        band_gains[b] = bits_to_f32(c_atom.eq_bands_db[b].load(Ordering::Relaxed));
+            if fx_on {
+                let fx_order = unpack_fx_order(c_atom.fx_order_bits.load(Ordering::Relaxed));
+                let ef = &c_atom.extra_fx;
+                let dsp_ef = &mut self.extra_fx[ch];
+                let ch_l_slice = &mut self.ch_l[..frames];
+                let ch_r_slice = &mut self.ch_r[..frames];
+
+                for stage_id in fx_order {
+                    match stage_id {
+                        0 => {
+                            for slot in &mut self.channel_vsts[ch] {
+                                slot.process(ch_l_slice, ch_r_slice);
+                            }
+                        }
+                        1 => {
+                            if ef.dist_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.distortion.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    DistortionParams {
+                                        level_db: bits_to_f32(
+                                            ef.dist_level_db.load(Ordering::Relaxed),
+                                        ),
+                                        threshold_db: bits_to_f32(
+                                            ef.dist_threshold_db.load(Ordering::Relaxed),
+                                        ),
+                                        noise_gate_db: bits_to_f32(
+                                            ef.dist_gate_db.load(Ordering::Relaxed),
+                                        ),
+                                        hi_cutoff_hz: bits_to_f32(
+                                            ef.dist_hi_hz.load(Ordering::Relaxed),
+                                        ),
+                                        lo_cutoff_hz: bits_to_f32(
+                                            ef.dist_lo_hz.load(Ordering::Relaxed),
+                                        ),
+                                        input_gain: bits_to_f32(
+                                            ef.dist_in_gain.load(Ordering::Relaxed),
+                                        ),
+                                        output_gain: bits_to_f32(
+                                            ef.dist_out_gain.load(Ordering::Relaxed),
+                                        ),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.distortion.clear();
+                            }
+                        }
+                        2 => {
+                            if ef.comp_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.compressor.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    CompressorParams {
+                                        threshold_db: bits_to_f32(
+                                            ef.comp_threshold_db.load(Ordering::Relaxed),
+                                        ),
+                                        ratio: bits_to_f32(ef.comp_ratio.load(Ordering::Relaxed)),
+                                        release_ms: bits_to_f32(
+                                            ef.comp_release_ms.load(Ordering::Relaxed),
+                                        ),
+                                        output_gain_db: bits_to_f32(
+                                            ef.comp_output_db.load(Ordering::Relaxed),
+                                        ),
+                                    },
+                                );
+                                ef.comp_gr_db.store(
+                                    f32_to_bits(dsp_ef.compressor.last_gr_db),
+                                    Ordering::Relaxed,
+                                );
+                            } else {
+                                dsp_ef.compressor.clear();
+                                ef.comp_gr_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+                            }
+                        }
+                        3 => {
+                            if ef.chorus_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.chorus.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    ChorusParams {
+                                        delay_ms: bits_to_f32(
+                                            ef.chorus_delay_ms.load(Ordering::Relaxed),
+                                        ),
+                                        speed_hz: bits_to_f32(
+                                            ef.chorus_speed_hz.load(Ordering::Relaxed),
+                                        ),
+                                        width_ms: bits_to_f32(
+                                            ef.chorus_width_ms.load(Ordering::Relaxed),
+                                        ),
+                                        depth: bits_to_f32(ef.chorus_depth.load(Ordering::Relaxed)),
+                                        lfo_wave: ef.chorus_wave.load(Ordering::Relaxed),
+                                        count: ef.chorus_count.load(Ordering::Relaxed),
+                                        input_gain: bits_to_f32(
+                                            ef.chorus_in_gain.load(Ordering::Relaxed),
+                                        ),
+                                        output_gain: bits_to_f32(
+                                            ef.chorus_out_gain.load(Ordering::Relaxed),
+                                        ),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.chorus.clear();
+                            }
+                        }
+                        4 => {
+                            if ef.flanger_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.flanger.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    FlangerParams {
+                                        delay_ms: bits_to_f32(
+                                            ef.flanger_delay_ms.load(Ordering::Relaxed),
+                                        ),
+                                        speed_hz: bits_to_f32(
+                                            ef.flanger_speed_hz.load(Ordering::Relaxed),
+                                        ),
+                                        width_ms: bits_to_f32(
+                                            ef.flanger_width_ms.load(Ordering::Relaxed),
+                                        ),
+                                        depth: bits_to_f32(
+                                            ef.flanger_depth.load(Ordering::Relaxed),
+                                        ),
+                                        feedback: bits_to_f32(
+                                            ef.flanger_feedback.load(Ordering::Relaxed),
+                                        ),
+                                        lfo_wave: ef.flanger_wave.load(Ordering::Relaxed),
+                                        input_gain: bits_to_f32(
+                                            ef.flanger_in_gain.load(Ordering::Relaxed),
+                                        ),
+                                        output_gain: bits_to_f32(
+                                            ef.flanger_out_gain.load(Ordering::Relaxed),
+                                        ),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.flanger.clear();
+                            }
+                        }
+                        5 => {
+                            if ef.phaser_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.phaser.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    PhaserParams {
+                                        delay_ms: bits_to_f32(
+                                            ef.phaser_delay_ms.load(Ordering::Relaxed),
+                                        ),
+                                        speed_hz: bits_to_f32(
+                                            ef.phaser_speed_hz.load(Ordering::Relaxed),
+                                        ),
+                                        width_ms: bits_to_f32(
+                                            ef.phaser_width_ms.load(Ordering::Relaxed),
+                                        ),
+                                        depth: bits_to_f32(ef.phaser_depth.load(Ordering::Relaxed)),
+                                        feedback: bits_to_f32(
+                                            ef.phaser_feedback.load(Ordering::Relaxed),
+                                        ),
+                                        lfo_wave: ef.phaser_wave.load(Ordering::Relaxed),
+                                        input_gain: bits_to_f32(
+                                            ef.phaser_in_gain.load(Ordering::Relaxed),
+                                        ),
+                                        output_gain: bits_to_f32(
+                                            ef.phaser_out_gain.load(Ordering::Relaxed),
+                                        ),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.phaser.clear();
+                            }
+                        }
+                        6 => {
+                            if ef.delay_enabled.load(Ordering::Relaxed) {
+                                dsp_ef.delay.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    SimpleDelayParams {
+                                        delay_ms: bits_to_f32(ef.delay_ms.load(Ordering::Relaxed)),
+                                        feedback: bits_to_f32(
+                                            ef.delay_feedback.load(Ordering::Relaxed),
+                                        ),
+                                        wet: bits_to_f32(ef.delay_wet.load(Ordering::Relaxed)),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.delay.clear();
+                            }
+                        }
+                        7 => {
+                            if ef.tap_enabled.load(Ordering::Relaxed) {
+                                let mut delay_ms = [0.0_f32; 4];
+                                let mut mix = [0.0_f32; 4];
+                                for t in 0..4 {
+                                    delay_ms[t] =
+                                        bits_to_f32(ef.tap_delay_ms[t].load(Ordering::Relaxed));
+                                    mix[t] = bits_to_f32(ef.tap_mix[t].load(Ordering::Relaxed));
+                                }
+                                dsp_ef.tap_delay.process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    FourTapDelayParams {
+                                        delay_ms,
+                                        mix,
+                                        feedback: bits_to_f32(
+                                            ef.tap_feedback.load(Ordering::Relaxed),
+                                        ),
+                                        wet: bits_to_f32(ef.tap_wet.load(Ordering::Relaxed)),
+                                    },
+                                );
+                            } else {
+                                dsp_ef.tap_delay.clear();
+                            }
+                        }
+                        8 => {
+                            if c_atom.eq_enabled.load(Ordering::Relaxed) {
+                                let preamp_db =
+                                    bits_to_f32(c_atom.eq_preamp_db.load(Ordering::Relaxed));
+                                let mut band_gains = [0.0_f32; 12];
+                                for b in 0..12 {
+                                    band_gains[b] =
+                                        bits_to_f32(c_atom.eq_bands_db[b].load(Ordering::Relaxed));
+                                }
+                                self.eqs[ch].process_block(
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    preamp_db,
+                                    &band_gains,
+                                );
+                            }
+                        }
+                        9 => {
+                            if c_atom.reverb_enabled.load(Ordering::Relaxed) {
+                                let algo = ReverbAlgorithm::from_u32(
+                                    c_atom.reverb_algo.load(Ordering::Relaxed),
+                                );
+                                let wet_db =
+                                    bits_to_f32(c_atom.reverb_mix.load(Ordering::Relaxed));
+                                let dry_db =
+                                    bits_to_f32(c_atom.reverb_dry_db.load(Ordering::Relaxed));
+                                let size =
+                                    bits_to_f32(c_atom.reverb_size.load(Ordering::Relaxed));
+                                let width =
+                                    bits_to_f32(c_atom.reverb_width.load(Ordering::Relaxed));
+                                let damp =
+                                    bits_to_f32(c_atom.reverb_damp.load(Ordering::Relaxed));
+                                let feedback =
+                                    bits_to_f32(c_atom.reverb_feedback.load(Ordering::Relaxed));
+                                self.reverbs[ch].process_block(
+                                    algo,
+                                    ch_l_slice,
+                                    ch_r_slice,
+                                    wet_db,
+                                    dry_db,
+                                    size,
+                                    width,
+                                    damp,
+                                    feedback,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
-                    self.eqs[ch].process_block(
-                        &mut self.ch_l[..frames],
-                        &mut self.ch_r[..frames],
-                        preamp_db,
-                        &band_gains,
-                    );
-                }
-                if c_atom.reverb_enabled.load(Ordering::Relaxed) {
-                    let algo = ReverbAlgorithm::from_u32(c_atom.reverb_algo.load(Ordering::Relaxed));
-                    let wet_db = bits_to_f32(c_atom.reverb_mix.load(Ordering::Relaxed));
-                    let dry_db = bits_to_f32(c_atom.reverb_dry_db.load(Ordering::Relaxed));
-                    let size = bits_to_f32(c_atom.reverb_size.load(Ordering::Relaxed));
-                    let width = bits_to_f32(c_atom.reverb_width.load(Ordering::Relaxed));
-                    let damp = bits_to_f32(c_atom.reverb_damp.load(Ordering::Relaxed));
-                    let feedback = bits_to_f32(c_atom.reverb_feedback.load(Ordering::Relaxed));
-                    self.reverbs[ch].process_block(
-                        algo,
-                        &mut self.ch_l[..frames],
-                        &mut self.ch_r[..frames],
-                        wet_db,
-                        dry_db,
-                        size,
-                        width,
-                        damp,
-                        feedback,
-                    );
                 }
             }
 

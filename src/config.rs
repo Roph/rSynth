@@ -9,7 +9,7 @@ use std::time::Instant;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const APP_VERSION: &str = "2.8.1";
+pub(crate) const APP_VERSION: &str = "2.9.0";
 pub(crate) const NUM_CHANNELS: usize = 16;
 pub(crate) const SYNTH_GAIN: f32 = 0.4;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
@@ -83,6 +83,9 @@ pub(crate) fn default_note_dim_percent() -> u32 {
 pub(crate) fn default_synth_gain() -> f32 {
     SYNTH_GAIN
 }
+pub(crate) fn default_theme_name() -> String {
+    "Midnight Studio".to_string()
+}
 
 // ============================================================================
 // PERSISTENT APPLICATION CONFIG (rSynth Config.json) & AUTOSAVE
@@ -137,8 +140,12 @@ pub(crate) struct AppConfig {
     pub(crate) last_session_dir: Option<String>,
     #[serde(default)]
     pub(crate) last_rec_dir: Option<String>,
+    #[serde(default = "default_theme_name")]
+    pub(crate) active_theme_name: String,
     #[serde(default)]
     pub(crate) last_session_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub(crate) detach_tool_windows: bool,
 }
 
 impl Default for AppConfig {
@@ -168,7 +175,9 @@ impl Default for AppConfig {
             last_fx_dir: None,
             last_session_dir: None,
             last_rec_dir: None,
+            active_theme_name: default_theme_name(),
             last_session_path: None,
+            detach_tool_windows: true,
         }
     }
 }
@@ -257,6 +266,7 @@ impl AppConfig {
         changed |= Self::ensure_default_subfolder(&base, "Sessions", &mut cfg.last_session_dir);
         changed |= Self::ensure_default_subfolder(&base, "Presets", &mut cfg.last_fx_dir);
         changed |= Self::ensure_default_subfolder(&base, "Recordings", &mut cfg.last_rec_dir);
+        let _ = fs::create_dir_all(base.join("themes"));
         changed
     }
 
@@ -780,6 +790,215 @@ pub(crate) fn level_to_meter_norm(linear: f32) -> f32 {
     t.powf(0.68)
 }
 
+pub(crate) struct ExtraFxAtomics {
+    // Simple Delay
+    pub(crate) delay_enabled: AtomicBool,
+    pub(crate) delay_ms: AtomicU32,
+    pub(crate) delay_feedback: AtomicU32,
+    pub(crate) delay_wet: AtomicU32,
+    // 4-Tap Delay
+    pub(crate) tap_enabled: AtomicBool,
+    pub(crate) tap_delay_ms: [AtomicU32; 4],
+    pub(crate) tap_mix: [AtomicU32; 4],
+    pub(crate) tap_feedback: AtomicU32,
+    pub(crate) tap_wet: AtomicU32,
+    // Compressor
+    pub(crate) comp_enabled: AtomicBool,
+    pub(crate) comp_threshold_db: AtomicU32,
+    pub(crate) comp_ratio: AtomicU32,
+    pub(crate) comp_release_ms: AtomicU32,
+    pub(crate) comp_output_db: AtomicU32,
+    pub(crate) comp_gr_db: AtomicU32,
+    // Flanger
+    pub(crate) flanger_enabled: AtomicBool,
+    pub(crate) flanger_delay_ms: AtomicU32,
+    pub(crate) flanger_speed_hz: AtomicU32,
+    pub(crate) flanger_width_ms: AtomicU32,
+    pub(crate) flanger_depth: AtomicU32,
+    pub(crate) flanger_feedback: AtomicU32,
+    pub(crate) flanger_wave: AtomicU32,
+    pub(crate) flanger_in_gain: AtomicU32,
+    pub(crate) flanger_out_gain: AtomicU32,
+    // Chorus
+    pub(crate) chorus_enabled: AtomicBool,
+    pub(crate) chorus_delay_ms: AtomicU32,
+    pub(crate) chorus_speed_hz: AtomicU32,
+    pub(crate) chorus_width_ms: AtomicU32,
+    pub(crate) chorus_depth: AtomicU32,
+    pub(crate) chorus_wave: AtomicU32,
+    pub(crate) chorus_count: AtomicU32,
+    pub(crate) chorus_in_gain: AtomicU32,
+    pub(crate) chorus_out_gain: AtomicU32,
+    // Phaser
+    pub(crate) phaser_enabled: AtomicBool,
+    pub(crate) phaser_delay_ms: AtomicU32,
+    pub(crate) phaser_speed_hz: AtomicU32,
+    pub(crate) phaser_width_ms: AtomicU32,
+    pub(crate) phaser_depth: AtomicU32,
+    pub(crate) phaser_feedback: AtomicU32,
+    pub(crate) phaser_wave: AtomicU32,
+    pub(crate) phaser_in_gain: AtomicU32,
+    pub(crate) phaser_out_gain: AtomicU32,
+    // Distortion
+    pub(crate) dist_enabled: AtomicBool,
+    pub(crate) dist_level_db: AtomicU32,
+    pub(crate) dist_threshold_db: AtomicU32,
+    pub(crate) dist_gate_db: AtomicU32,
+    pub(crate) dist_hi_hz: AtomicU32,
+    pub(crate) dist_lo_hz: AtomicU32,
+    pub(crate) dist_in_gain: AtomicU32,
+    pub(crate) dist_out_gain: AtomicU32,
+}
+
+impl ExtraFxAtomics {
+    pub(crate) fn new() -> Self {
+        Self {
+            delay_enabled: AtomicBool::new(false),
+            delay_ms: AtomicU32::new(f32_to_bits(375.0)),
+            delay_feedback: AtomicU32::new(f32_to_bits(0.33)),
+            delay_wet: AtomicU32::new(f32_to_bits(0.33)),
+
+            tap_enabled: AtomicBool::new(false),
+            tap_delay_ms: [
+                AtomicU32::new(f32_to_bits(0.0)),
+                AtomicU32::new(f32_to_bits(333.0)),
+                AtomicU32::new(f32_to_bits(666.0)),
+                AtomicU32::new(f32_to_bits(999.0)),
+            ],
+            tap_mix: [
+                AtomicU32::new(f32_to_bits(1.0)),
+                AtomicU32::new(f32_to_bits(0.66)),
+                AtomicU32::new(f32_to_bits(0.33)),
+                AtomicU32::new(f32_to_bits(0.15)),
+            ],
+            tap_feedback: AtomicU32::new(f32_to_bits(0.33)),
+            tap_wet: AtomicU32::new(f32_to_bits(1.0)),
+
+            comp_enabled: AtomicBool::new(false),
+            comp_threshold_db: AtomicU32::new(f32_to_bits(-20.0)),
+            comp_ratio: AtomicU32::new(f32_to_bits(2.0)),
+            comp_release_ms: AtomicU32::new(f32_to_bits(100.0)),
+            comp_output_db: AtomicU32::new(f32_to_bits(0.0)),
+            comp_gr_db: AtomicU32::new(f32_to_bits(0.0)),
+
+            flanger_enabled: AtomicBool::new(false),
+            flanger_delay_ms: AtomicU32::new(f32_to_bits(1.24)),
+            flanger_speed_hz: AtomicU32::new(f32_to_bits(0.10)),
+            flanger_width_ms: AtomicU32::new(f32_to_bits(6.98)),
+            flanger_depth: AtomicU32::new(f32_to_bits(0.70)),
+            flanger_feedback: AtomicU32::new(f32_to_bits(0.75)),
+            flanger_wave: AtomicU32::new(0),
+            flanger_in_gain: AtomicU32::new(f32_to_bits(1.0)),
+            flanger_out_gain: AtomicU32::new(f32_to_bits(0.50)),
+
+            chorus_enabled: AtomicBool::new(false),
+            chorus_delay_ms: AtomicU32::new(f32_to_bits(1.69)),
+            chorus_speed_hz: AtomicU32::new(f32_to_bits(0.10)),
+            chorus_width_ms: AtomicU32::new(f32_to_bits(7.00)),
+            chorus_depth: AtomicU32::new(f32_to_bits(0.70)),
+            chorus_wave: AtomicU32::new(0),
+            chorus_count: AtomicU32::new(4),
+            chorus_in_gain: AtomicU32::new(f32_to_bits(0.75)),
+            chorus_out_gain: AtomicU32::new(f32_to_bits(0.65)),
+
+            phaser_enabled: AtomicBool::new(false),
+            phaser_delay_ms: AtomicU32::new(f32_to_bits(1.60)),
+            phaser_speed_hz: AtomicU32::new(f32_to_bits(0.15)),
+            phaser_width_ms: AtomicU32::new(f32_to_bits(1.60)),
+            phaser_depth: AtomicU32::new(f32_to_bits(0.50)),
+            phaser_feedback: AtomicU32::new(f32_to_bits(0.20)),
+            phaser_wave: AtomicU32::new(0),
+            phaser_in_gain: AtomicU32::new(f32_to_bits(0.50)),
+            phaser_out_gain: AtomicU32::new(f32_to_bits(1.00)),
+
+            dist_enabled: AtomicBool::new(false),
+            dist_level_db: AtomicU32::new(f32_to_bits(20.0)),
+            dist_threshold_db: AtomicU32::new(f32_to_bits(-18.06)),
+            dist_gate_db: AtomicU32::new(f32_to_bits(-24.29)),
+            dist_hi_hz: AtomicU32::new(f32_to_bits(3000.0)),
+            dist_lo_hz: AtomicU32::new(f32_to_bits(800.0)),
+            dist_in_gain: AtomicU32::new(f32_to_bits(1.00)),
+            dist_out_gain: AtomicU32::new(f32_to_bits(1.35)),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.delay_enabled.store(false, Ordering::Relaxed);
+        self.delay_ms.store(f32_to_bits(375.0), Ordering::Relaxed);
+        self.delay_feedback.store(f32_to_bits(0.33), Ordering::Relaxed);
+        self.delay_wet.store(f32_to_bits(0.33), Ordering::Relaxed);
+
+        self.tap_enabled.store(false, Ordering::Relaxed);
+        let d_defs = [0.0_f32, 333.0, 666.0, 999.0];
+        let m_defs = [1.0_f32, 0.66, 0.33, 0.15];
+        for t in 0..4 {
+            self.tap_delay_ms[t].store(f32_to_bits(d_defs[t]), Ordering::Relaxed);
+            self.tap_mix[t].store(f32_to_bits(m_defs[t]), Ordering::Relaxed);
+        }
+        self.tap_feedback.store(f32_to_bits(0.33), Ordering::Relaxed);
+        self.tap_wet.store(f32_to_bits(1.0), Ordering::Relaxed);
+
+        self.comp_enabled.store(false, Ordering::Relaxed);
+        self.comp_threshold_db.store(f32_to_bits(-20.0), Ordering::Relaxed);
+        self.comp_ratio.store(f32_to_bits(2.0), Ordering::Relaxed);
+        self.comp_release_ms.store(f32_to_bits(100.0), Ordering::Relaxed);
+        self.comp_output_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+        self.comp_gr_db.store(f32_to_bits(0.0), Ordering::Relaxed);
+
+        self.flanger_enabled.store(false, Ordering::Relaxed);
+        self.flanger_delay_ms.store(f32_to_bits(1.24), Ordering::Relaxed);
+        self.flanger_speed_hz.store(f32_to_bits(0.10), Ordering::Relaxed);
+        self.flanger_width_ms.store(f32_to_bits(6.98), Ordering::Relaxed);
+        self.flanger_depth.store(f32_to_bits(0.70), Ordering::Relaxed);
+        self.flanger_feedback.store(f32_to_bits(0.75), Ordering::Relaxed);
+        self.flanger_wave.store(0, Ordering::Relaxed);
+        self.flanger_in_gain.store(f32_to_bits(1.0), Ordering::Relaxed);
+        self.flanger_out_gain.store(f32_to_bits(0.50), Ordering::Relaxed);
+
+        self.chorus_enabled.store(false, Ordering::Relaxed);
+        self.chorus_delay_ms.store(f32_to_bits(1.69), Ordering::Relaxed);
+        self.chorus_speed_hz.store(f32_to_bits(0.10), Ordering::Relaxed);
+        self.chorus_width_ms.store(f32_to_bits(7.00), Ordering::Relaxed);
+        self.chorus_depth.store(f32_to_bits(0.70), Ordering::Relaxed);
+        self.chorus_wave.store(0, Ordering::Relaxed);
+        self.chorus_count.store(4, Ordering::Relaxed);
+        self.chorus_in_gain.store(f32_to_bits(0.75), Ordering::Relaxed);
+        self.chorus_out_gain.store(f32_to_bits(0.65), Ordering::Relaxed);
+
+        self.phaser_enabled.store(false, Ordering::Relaxed);
+        self.phaser_delay_ms.store(f32_to_bits(1.60), Ordering::Relaxed);
+        self.phaser_speed_hz.store(f32_to_bits(0.15), Ordering::Relaxed);
+        self.phaser_width_ms.store(f32_to_bits(1.60), Ordering::Relaxed);
+        self.phaser_depth.store(f32_to_bits(0.50), Ordering::Relaxed);
+        self.phaser_feedback.store(f32_to_bits(0.20), Ordering::Relaxed);
+        self.phaser_wave.store(0, Ordering::Relaxed);
+        self.phaser_in_gain.store(f32_to_bits(0.50), Ordering::Relaxed);
+        self.phaser_out_gain.store(f32_to_bits(1.00), Ordering::Relaxed);
+
+        self.dist_enabled.store(false, Ordering::Relaxed);
+        self.dist_level_db.store(f32_to_bits(20.0), Ordering::Relaxed);
+        self.dist_threshold_db.store(f32_to_bits(-18.06), Ordering::Relaxed);
+        self.dist_gate_db.store(f32_to_bits(-24.29), Ordering::Relaxed);
+        self.dist_hi_hz.store(f32_to_bits(3000.0), Ordering::Relaxed);
+        self.dist_lo_hz.store(f32_to_bits(800.0), Ordering::Relaxed);
+        self.dist_in_gain.store(f32_to_bits(1.00), Ordering::Relaxed);
+        self.dist_out_gain.store(f32_to_bits(1.35), Ordering::Relaxed);
+    }
+
+    pub(crate) fn any_delay_comp_active(&self) -> bool {
+        self.delay_enabled.load(Ordering::Relaxed)
+            || self.tap_enabled.load(Ordering::Relaxed)
+            || self.comp_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn any_mod_drive_active(&self) -> bool {
+        self.chorus_enabled.load(Ordering::Relaxed)
+            || self.flanger_enabled.load(Ordering::Relaxed)
+            || self.phaser_enabled.load(Ordering::Relaxed)
+            || self.dist_enabled.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) struct ChannelAtomics {
     pub(crate) fader_l_db: AtomicU32,
     pub(crate) fader_r_db: AtomicU32,
@@ -801,6 +1020,8 @@ pub(crate) struct ChannelAtomics {
     pub(crate) eq_enabled: AtomicBool,
     pub(crate) eq_preamp_db: AtomicU32,
     pub(crate) eq_bands_db: [AtomicU32; 12],
+    pub(crate) extra_fx: ExtraFxAtomics,
+    pub(crate) fx_order_bits: AtomicU64,
     pub(crate) peak_inst_l: AtomicU32,
     pub(crate) peak_inst_r: AtomicU32,
     pub(crate) peak_out_l: AtomicU32,
@@ -814,6 +1035,64 @@ pub(crate) struct ChannelAtomics {
     pub(crate) note_on_ms: [AtomicU64; 128],
     /// Per-MIDI-note (0..127) timestamp in elapsed_ms() when NOTE OFF occurred (for LED fade-out)
     pub(crate) note_off_ms: [AtomicU64; 128],
+}
+
+pub(crate) const FX_STAGE_COUNT: usize = 10;
+pub(crate) const DEFAULT_FX_ORDER: [u8; FX_STAGE_COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+pub(crate) fn fx_stage_label(id: u8) -> &'static str {
+    match id {
+        0 => "VST2 Effect Chain",
+        1 => "Distortion",
+        2 => "Compressor",
+        3 => "Chorus",
+        4 => "Flanger",
+        5 => "Phaser",
+        6 => "Simple Delay",
+        7 => "4-Tap Delay",
+        8 => "12-Band Graphic EQ",
+        9 => "Stereo Reverb",
+        _ => "Unknown",
+    }
+}
+
+pub(crate) fn pack_fx_order(order: [u8; FX_STAGE_COUNT]) -> u64 {
+    let mut bits = 0_u64;
+    for (i, &stage) in order.iter().enumerate() {
+        bits |= ((stage as u64) & 0xF) << (i * 4);
+    }
+    bits
+}
+
+pub(crate) fn unpack_fx_order(bits: u64) -> [u8; FX_STAGE_COUNT] {
+    let mut out = [0_u8; FX_STAGE_COUNT];
+    let mut seen = [false; FX_STAGE_COUNT];
+    for i in 0..FX_STAGE_COUNT {
+        let v = ((bits >> (i * 4)) & 0xF) as usize;
+        if v >= FX_STAGE_COUNT || seen[v] {
+            return DEFAULT_FX_ORDER;
+        }
+        seen[v] = true;
+        out[i] = v as u8;
+    }
+    out
+}
+
+pub(crate) fn normalize_fx_order_slice(raw: &[u8]) -> [u8; FX_STAGE_COUNT] {
+    if raw.len() != FX_STAGE_COUNT {
+        return DEFAULT_FX_ORDER;
+    }
+    let mut out = [0_u8; FX_STAGE_COUNT];
+    let mut seen = [false; FX_STAGE_COUNT];
+    for (i, &v) in raw.iter().enumerate() {
+        let idx = v as usize;
+        if idx >= FX_STAGE_COUNT || seen[idx] {
+            return DEFAULT_FX_ORDER;
+        }
+        seen[idx] = true;
+        out[i] = v;
+    }
+    out
 }
 
 impl ChannelAtomics {
@@ -839,6 +1118,8 @@ impl ChannelAtomics {
             eq_enabled: AtomicBool::new(true),
             eq_preamp_db: AtomicU32::new(f32_to_bits(0.0)),
             eq_bands_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
+            extra_fx: ExtraFxAtomics::new(),
+            fx_order_bits: AtomicU64::new(pack_fx_order(DEFAULT_FX_ORDER)),
             peak_inst_l: AtomicU32::new(0),
             peak_inst_r: AtomicU32::new(0),
             peak_out_l: AtomicU32::new(0),
@@ -1033,6 +1314,8 @@ pub(crate) enum PendingFileDialog {
     LoadReverbVfxb { ch: usize },
     SaveEq { ch: usize },
     LoadEq { ch: usize },
+    SaveExtraFx { ch: usize, kind: ExtraFxKind },
+    LoadExtraFx { ch: usize, kind: ExtraFxKind },
     LoadChannelVsti { ch: usize },
     SaveChannelVstiPreset { ch: usize },
     LoadChannelVstiPreset { ch: usize },
@@ -1042,6 +1325,47 @@ pub(crate) enum PendingFileDialog {
     LoadMasterVstPreset { slot_idx: usize },
     BrowseConfigDir { target: ConfigDirTarget },
     ExportTbtToMidi { source_path: PathBuf },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExtraFxKind {
+    SimpleDelay,
+    FourTapDelay,
+    Compressor,
+    Chorus,
+    Flanger,
+    Phaser,
+    Distortion,
+}
+
+impl ExtraFxKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::SimpleDelay => "Simple Delay",
+            Self::FourTapDelay => "4-Tap Delay",
+            Self::Compressor => "Compressor",
+            Self::Chorus => "Chorus",
+            Self::Flanger => "Flanger",
+            Self::Phaser => "Phaser",
+            Self::Distortion => "Distortion",
+        }
+    }
+
+    pub(crate) fn ext(self) -> &'static str {
+        match self {
+            Self::SimpleDelay => "sdelay.json",
+            Self::FourTapDelay => "tapdelay.json",
+            Self::Compressor => "comp.json",
+            Self::Chorus => "chorus.json",
+            Self::Flanger => "flanger.json",
+            Self::Phaser => "phaser.json",
+            Self::Distortion => "dist.json",
+        }
+    }
+
+    pub(crate) fn suffix(self) -> String {
+        format!(".{}", self.ext())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1080,6 +1404,7 @@ pub(crate) enum ActiveTab {
     Mixer,
     Sf2Explorer,
     MidiPlayer,
+    Config,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

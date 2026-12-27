@@ -6,7 +6,6 @@ use std::path::Path;
 
 const TBT_TICKS_PER_BEAT: i128 = 192; // 0xC0
 const TBT_TICKS_PER_SPACE: i128 = 48; // 192 / 4
-const MICROS_PER_SECOND: i128 = 1_000_000;
 const MICROS_PER_MINUTE: i128 = 60_000_000;
 const MICROS_PER_64TH_NUM: i128 = 1_000_000;
 const MICROS_PER_64TH_DEN: i128 = 64;

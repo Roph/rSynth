@@ -12,14 +12,19 @@ impl RophSynthApp {
     // ========================================================================
     pub(crate) fn render_mixer_tab(&mut self, ctx: &egui::Context) {
         self.render_bottom_status_bar(ctx);
+        let pal = self.active_palette();
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(122, 126, 134))
+                    .fill(pal.console_bg)
                     .inner_margin(egui::Margin::same(6.0)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 1.5);
+                ui.spacing_mut().interact_size.y = 18.0;
+
                 let post_fader = self.shared.meter_post_fader.load(Ordering::Relaxed);
                 let preset_names = self
                     .shared
@@ -33,25 +38,26 @@ impl RophSynthApp {
                 let row_h = 282.0;
                 let mut master_top_rect: Option<egui::Rect> = None;
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     let master_top_resp = egui::Frame::none()
-                        .fill(Color32::from_rgb(150, 154, 162))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(75, 80, 88)))
-                        .rounding(Rounding::same(3.0))
+                        .fill(pal.strip_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.strip_border))
+                        .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::same(4.0))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(master_w, row_h),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
-                                    ui.set_min_width(master_w);
+                                    ui.set_min_size(Vec2::new(master_w, row_h));
+                                    ui.set_max_size(Vec2::new(master_w, row_h));
                                     ui.label(
                                         egui::RichText::new("Master")
                                             .size(11.5)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 22, 26)),
+                                            .color(pal.strip_text),
                                     );
                                     let _ = Self::draw_fader_and_meter(
                                         ui,
@@ -198,20 +204,21 @@ impl RophSynthApp {
 
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     let master_bot_resp = egui::Frame::none()
-                        .fill(Color32::from_rgb(150, 154, 162))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(75, 80, 88)))
-                        .rounding(Rounding::same(3.0))
+                        .fill(pal.strip_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.strip_border))
+                        .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::same(4.0))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(master_w, row_h),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
-                                    ui.set_min_width(master_w);
+                                    ui.set_min_size(Vec2::new(master_w, row_h));
+                                    ui.set_max_size(Vec2::new(master_w, row_h));
                                     ui.add_space(6.0);
                                     if ui
                                         .add_sized(
@@ -278,6 +285,14 @@ impl RophSynthApp {
                                         .clicked()
                                     {
                                         self.show_master_fx_drawer = !self.show_master_fx_drawer;
+                                        if self.show_master_fx_drawer
+                                            && self.config.detach_tool_windows
+                                        {
+                                            ui.ctx().send_viewport_cmd_to(
+                                                Self::master_fx_viewport_id(),
+                                                egui::ViewportCommand::Focus,
+                                            );
+                                        }
                                     }
 
                                     ui.add_space(6.0);
@@ -375,17 +390,19 @@ impl RophSynthApp {
         preset_name: &str,
         post_fader: bool,
     ) {
+        let pal = self.active_palette();
         let frame_resp = egui::Frame::none()
-            .fill(Color32::from_rgb(150, 154, 162))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(75, 80, 88)))
-            .rounding(Rounding::same(3.0))
+            .fill(pal.strip_bg)
+            .stroke(Stroke::new(1.0_f32, pal.strip_border))
+            .rounding(Rounding::same(5.0))
             .inner_margin(egui::Margin::same(4.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(ch_w, row_h),
                     egui::Layout::top_down(egui::Align::Center),
                     |ui| {
-                        ui.set_min_width(ch_w);
+                        ui.set_min_size(Vec2::new(ch_w, row_h));
+                        ui.set_max_size(Vec2::new(ch_w, row_h));
                         let has_custom_sf2 = self.channel_custom_sf2[ch].is_some();
                         let vsti_name = self.channel_vsti_ui[ch]
                             .as_ref()
@@ -393,118 +410,16 @@ impl RophSynthApp {
                         let has_vsti = vsti_name.is_some();
                         let display_name = vsti_name.as_deref().unwrap_or(preset_name);
                         let is_locked = self.channel_locked_preset[ch].is_some();
-                        let header_resp = egui::Frame::none()
-                            .fill(if has_vsti {
-                                Color32::from_rgb(44, 28, 72)
-                            } else {
-                                Color32::from_rgb(18, 52, 64)
-                            })
-                            .rounding(Rounding::same(2.0))
-                            .inner_margin(egui::Margin::symmetric(4.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ch_w - 8.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.5;
-
-                                    let now_ms = self.shared.elapsed_ms();
-                                    let last_ms = self.shared.channels[ch]
-                                        .midi_activity_ms
-                                        .load(Ordering::Relaxed);
-                                    let active =
-                                        last_ms > 0 && now_ms.saturating_sub(last_ms) < 130;
-                                    let (led_r, _) = ui.allocate_exact_size(
-                                        Vec2::new(6.0, 10.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        led_r.center(),
-                                        2.6,
-                                        if active {
-                                            Color32::from_rgb(55, 245, 145)
-                                        } else {
-                                            Color32::from_rgb(38, 68, 72)
-                                        },
-                                    );
-
-                                    ui.label(
-                                        egui::RichText::new(format!("{:02}:", ch + 1))
-                                            .size(9.5)
-                                            .strong()
-                                            .color(Color32::from_rgb(125, 225, 245)),
-                                    );
-
-                                    if let Some(info) = self.channel_vsti_ui[ch].clone() {
-                                        let clicked = ui
-                                            .scope(|ui| {
-                                                ui.spacing_mut().button_padding =
-                                                    Vec2::new(3.0, 0.5);
-                                                let btn = ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("VSTi")
-                                                                .size(8.0)
-                                                                .strong()
-                                                                .color(Color32::WHITE),
-                                                        )
-                                                        .fill(Color32::from_rgb(145, 100, 245))
-                                                        .stroke(Stroke::NONE)
-                                                        .rounding(Rounding::same(2.0))
-                                                        .min_size(Vec2::new(0.0, 12.0)),
-                                                    )
-                                                    .on_hover_cursor(
-                                                        egui::CursorIcon::PointingHand,
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "Click to open {} editor",
-                                                        info.name
-                                                    ));
-                                                btn.clicked()
-                                            })
-                                            .inner;
-                                        if clicked {
-                                            self.vst_gui_manager.open_editor(info.id);
-                                        }
-                                    } else if has_custom_sf2 {
-                                        egui::Frame::none()
-                                            .fill(Color32::from_rgb(225, 155, 35))
-                                            .rounding(Rounding::same(2.0))
-                                            .inner_margin(egui::Margin::symmetric(2.0, 0.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new("SF")
-                                                        .size(8.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(20, 20, 24)),
-                                                );
-                                            });
-                                    }
-
-                                    if is_locked {
-                                        egui::Frame::none()
-                                            .fill(Color32::from_rgb(235, 95, 155))
-                                            .rounding(Rounding::same(2.0))
-                                            .inner_margin(egui::Margin::symmetric(2.0, 0.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new("LCK")
-                                                        .size(8.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                );
-                                            });
-                                    }
-
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(display_name)
-                                                .size(9.5)
-                                                .color(Color32::from_rgb(165, 238, 248)),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            })
-                            .response;
+                        let has_notes = !self.channel_scratchpads[ch].trim().is_empty();
+                        let note_preview: String = if has_notes {
+                            self.channel_scratchpads[ch]
+                                .trim()
+                                .chars()
+                                .take(120)
+                                .collect()
+                        } else {
+                            String::new()
+                        };
 
                         let mut hover_tip = format!("Ch {:02}: {}", ch + 1, display_name);
                         if let Some(info) = &self.channel_vsti_ui[ch] {
@@ -519,13 +434,27 @@ impl RophSynthApp {
                             hover_tip
                                 .push_str(&format!("\nLocked Preset: Bank {} / Patch {}", lb, lp));
                         }
-                        hover_tip.push_str("\n(Right-click header for SoundFont / VST2i options)");
+                        hover_tip.push_str(
+                            "\n(Right-click header for SoundFont / VST2i / Scratch Pad options)",
+                        );
 
-                        let header_click = header_resp
-                            .interact(Sense::click())
-                            .on_hover_text(hover_tip);
+                        // Allocate and register header background hit-testing FIRST so child
+                        // buttons (e.g. "VSTi") stay strictly above it and receive clicks.
+                        let hdr_h = 18.0;
+                        let (hdr_rect, hdr_bg_resp) =
+                            ui.allocate_exact_size(Vec2::new(ch_w, hdr_h), Sense::click());
+                        ui.painter().rect_filled(
+                            hdr_rect,
+                            Rounding::same(3.0),
+                            if has_vsti {
+                                pal.vsti_header_bg
+                            } else {
+                                pal.ch_header_bg
+                            },
+                        );
 
-                        header_click.context_menu(|ui| {
+                        let hdr_click = hdr_bg_resp.on_hover_text(hover_tip);
+                        hdr_click.context_menu(|ui| {
                             if !has_vsti
                                 && (self.channel_custom_sf2[ch].is_some()
                                     || self.global_sf2.is_some())
@@ -592,7 +521,102 @@ impl RophSynthApp {
                                     ui.close_menu();
                                 }
                             }
+
+                            ui.separator();
+                            let pad_label = if !has_notes {
+                                "Open Scratch Pad"
+                            } else {
+                                "Open Scratch Pad *"
+                            };
+                            if ui.button(pad_label).clicked() {
+                                self.open_scratchpad_ch[ch] = true;
+                                if self.config.detach_tool_windows {
+                                    ui.ctx().send_viewport_cmd_to(
+                                        Self::scratchpad_viewport_id(ch),
+                                        egui::ViewportCommand::Focus,
+                                    );
+                                }
+                                ui.close_menu();
+                            }
                         });
+
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(hdr_rect.shrink2(Vec2::new(4.0, 1.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{:02}:", ch + 1))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(pal.lcd_text),
+                                    )
+                                    .selectable(false),
+                                );
+
+                                if let Some(info) = self.channel_vsti_ui[ch].clone() {
+                                    let clicked = ui
+                                        .scope(|ui| {
+                                            ui.spacing_mut().button_padding =
+                                                Vec2::new(3.0, 0.5);
+                                            ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("VSTi")
+                                                        .size(8.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(145, 100, 245))
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(2.0))
+                                                .min_size(Vec2::new(0.0, 12.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "Click to open {} editor",
+                                                info.name
+                                            ))
+                                            .clicked()
+                                        })
+                                        .inner;
+                                    if clicked {
+                                        self.vst_gui_manager.open_editor(info.id);
+                                    }
+                                } else if has_custom_sf2 {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(225, 155, 35))
+                                        .rounding(Rounding::same(2.0))
+                                        .inner_margin(egui::Margin::symmetric(2.0, 0.0))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("SF")
+                                                        .size(8.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(20, 20, 24)),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                }
+
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(display_name)
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(165, 238, 248)),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            },
+                        );
+
+                        let strip_inner_left = hdr_rect.left();
+                        let strip_inner_right = hdr_rect.right();
 
                         let ch_salt = format!("ch_{}", ch);
                         let fader_resp = {
@@ -666,6 +690,102 @@ impl RophSynthApp {
                                 ui.close_menu();
                             }
                         });
+
+                        // Bare clickable padlock (left of faders) and "T" note icon (right of faders)
+                        let icon_top = fader_resp.rect.top() + 3.0;
+                        if let Some((lb, lp)) = self.channel_locked_preset[ch] {
+                            let lock_rect = egui::Rect::from_min_size(
+                                egui::pos2(strip_inner_left + 1.0, icon_top),
+                                Vec2::new(13.0, 14.0),
+                            );
+                            let lock_resp = ui
+                                .interact(
+                                    lock_rect,
+                                    ui.id().with(("ch_lock_icon", ch)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Locked Preset: Bank {} / Patch {}\nClick to locate in SoundFont Explorer",
+                                    lb, lp
+                                ));
+                            let col = if lock_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                pal.strip_text
+                            };
+                            let cx = lock_rect.center().x;
+                            let body = egui::Rect::from_min_max(
+                                egui::pos2(cx - 4.0, lock_rect.top() + 6.0),
+                                egui::pos2(cx + 4.0, lock_rect.bottom() - 1.5),
+                            );
+                            let p = ui.painter();
+                            let arch_r = 2.6_f32;
+                            let arch_c = egui::pos2(cx, lock_rect.top() + 4.2);
+                            let mut arch_pts = Vec::with_capacity(9);
+                            for s in 0..=8 {
+                                let a =
+                                    std::f32::consts::PI + (s as f32 / 8.0) * std::f32::consts::PI;
+                                arch_pts.push(arch_c + Vec2::new(a.cos(), a.sin()) * arch_r);
+                            }
+                            p.line_segment(
+                                [egui::pos2(cx - arch_r, lock_rect.top() + 6.3), arch_pts[0]],
+                                Stroke::new(1.3_f32, col),
+                            );
+                            p.line_segment(
+                                [egui::pos2(cx + arch_r, lock_rect.top() + 6.3), arch_pts[8]],
+                                Stroke::new(1.3_f32, col),
+                            );
+                            p.add(egui::Shape::line(arch_pts, Stroke::new(1.3_f32, col)));
+                            p.rect_filled(body, Rounding::same(1.5), col);
+                            p.circle_filled(
+                                egui::pos2(cx, body.center().y - 0.3),
+                                1.0,
+                                pal.strip_bg,
+                            );
+                            if lock_resp.clicked() {
+                                self.locate_channel_instrument_in_explorer(ch);
+                            }
+                        }
+
+                        if has_notes {
+                            let note_rect = egui::Rect::from_min_size(
+                                egui::pos2(strip_inner_right - 14.0, icon_top),
+                                Vec2::new(13.0, 14.0),
+                            );
+                            let note_resp = ui
+                                .interact(
+                                    note_rect,
+                                    ui.id().with(("ch_note_icon", ch)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Scratch Pad (click to open):\n{}",
+                                    note_preview
+                                ));
+                            let col = if note_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                pal.strip_text
+                            };
+                            ui.painter().text(
+                                note_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "T",
+                                egui::FontId::proportional(11.5),
+                                col,
+                            );
+                            if note_resp.clicked() {
+                                self.open_scratchpad_ch[ch] = true;
+                                if self.config.detach_tool_windows {
+                                    ui.ctx().send_viewport_cmd_to(
+                                        Self::scratchpad_viewport_id(ch),
+                                        egui::ViewportCommand::Focus,
+                                    );
+                                }
+                            }
+                        }
 
                         let c = &self.shared.channels[ch];
                         Self::draw_db_and_link_row(ui, &ch_salt, ch_w, c);
@@ -773,6 +893,12 @@ impl RophSynthApp {
                                     }
                                     if fx_btn.secondary_clicked() {
                                         self.open_fx_drawer_ch = Some(ch);
+                                        if self.config.detach_tool_windows {
+                                            ui.ctx().send_viewport_cmd_to(
+                                                Self::channel_fx_viewport_id(ch),
+                                                egui::ViewportCommand::Focus,
+                                            );
+                                        }
                                     }
                                 });
                             });
@@ -856,7 +982,28 @@ impl RophSynthApp {
                     },
                 );
             });
-        self.drop_zones.channel_strip_rects[ch] = Some(frame_resp.response.rect);
+        let r = frame_resp.response.rect;
+        let now_ms = self.shared.elapsed_ms();
+        let last_ms = self.shared.channels[ch]
+            .midi_activity_ms
+            .load(Ordering::Relaxed);
+        let midi_active = last_ms > 0 && now_ms.saturating_sub(last_ms) < 130;
+        let pip_col = if midi_active {
+            pal.led_active
+        } else {
+            Color32::from_rgba_unmultiplied(pal.led_idle.r(), pal.led_idle.g(), pal.led_idle.b(), 110)
+        };
+        let pip_sz = 9.0_f32;
+        let pip_pts = vec![
+            egui::pos2(r.left() + 1.0, r.top() + 1.0 + pip_sz),
+            egui::pos2(r.left() + 1.0, r.top() + 3.5),
+            egui::pos2(r.left() + 3.5, r.top() + 1.0),
+            egui::pos2(r.left() + 1.0 + pip_sz, r.top() + 1.0),
+        ];
+        ui.painter()
+            .add(egui::Shape::convex_polygon(pip_pts, pip_col, Stroke::NONE));
+
+        self.drop_zones.channel_strip_rects[ch] = Some(r);
     }
 
     pub(crate) fn format_pan(pan: f32) -> String {

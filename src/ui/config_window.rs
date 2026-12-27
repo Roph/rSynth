@@ -1,129 +1,73 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, Vec2};
+use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 
 use crate::config::*;
 use crate::midi_engine::{AudioCmd, MidiOutCmd};
+use crate::theme::{open_folder_in_file_manager, Theme};
+use crate::ui::widgets::{
+    modern_color_row, modern_danger_button, modern_primary_button, modern_secondary_button,
+    modern_section_header, modern_tab_strip, vector_folder_button,
+};
 use crate::RophSynthApp;
 
 impl RophSynthApp {
     // ========================================================================
-    // DEBUG LOG, CONFIG & ABOUT, RECOVERY & EXIT GUARD POPUPS
+    // FULL-TAB CONFIG & ABOUT (RABIT-MATCHED LAYOUT + THEME EDITOR)
     // ========================================================================
-    pub(crate) fn render_modal_popups(&mut self, ctx: &egui::Context) {
-        // DEBUG LOG CONSOLE WINDOW
-        if self.shared.debug.is_enabled() && self.show_debug_window {
-            let mut open = true;
-            egui::Window::new("rSynth Debug Log (rSynth Debug.log)")
-                .open(&mut open)
-                .default_width(680.0)
-                .default_height(260.0)
-                .resizable(true)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Clear Log").clicked() {
-                            self.shared.debug.clear();
-                        }
-                        if ui.button("Copy All").clicked() {
-                            let txt = self.shared.debug.snapshot_lines().join("\n");
-                            ctx.copy_text(txt);
-                        }
-                        ui.label(
-                            egui::RichText::new(
-                                "Logs MIDI Note-On, zone-safe velocity scaling, SoundFont attenuation, and render peaks.",
-                            )
-                            .size(11.0)
-                            .color(Color32::from_rgb(170, 180, 195)),
-                        );
-                    });
-                    ui.separator();
-                    let lines = self.shared.debug.snapshot_lines();
-                    egui::ScrollArea::vertical()
-                        .id_salt("debug_log_scroll")
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &lines {
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(165, 235, 195)),
-                                );
-                            }
-                        });
-                });
-            if !open {
-                self.show_debug_window = false;
-            }
-        }
+    pub(crate) fn render_config_tab(&mut self, ctx: &egui::Context) {
+        self.render_bottom_status_bar(ctx);
+        let pal = self.active_palette();
+        let logo_tex = self.ensure_logo_texture(ctx);
 
-        // UNIFIED CONFIG & ABOUT WINDOW
-        if self.show_config_window {
-            let mut open = true;
-            let logo_tex = self
-                .about_logo_texture
-                .get_or_insert_with(|| {
-                    let (rgba, w, h) = load_embedded_logo_rgba();
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        &rgba,
-                    );
-                    ctx.load_texture(
-                        "rophsynth_about_logo",
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    )
-                })
-                .clone();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.panel_bg)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let mut config_dirty = false;
+                let total_h = ui.available_height();
+                let about_w = 264.0;
 
-            egui::Window::new("rSynth Settings & About")
-                .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    let mut config_dirty = false;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
 
-                    ui.horizontal_top(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(510.0);
-                            ui.set_min_height(435.0);
-
-                            // Settings Category Tabs: General | Audio | Display
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                for (tab, title) in [
+                    // LEFT: Settings Workspace with Rabit-style top-accented tab strip
+                    let left_w = (ui.available_width() - about_w - 1.0).max(400.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, total_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(left_w);
+                            modern_tab_strip(
+                                ui,
+                                &pal,
+                                &mut self.active_config_tab,
+                                &[
                                     (ConfigTab::General, "General"),
                                     (ConfigTab::Audio, "Audio"),
-                                    (ConfigTab::Display, "Display"),
-                                ] {
-                                    let sel = self.active_config_tab == tab;
-                                    if ui
-                                        .add_sized(
-                                            [88.0, 24.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(title)
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(if sel {
-                                                Color32::from_rgb(36, 118, 178)
-                                            } else {
-                                                Color32::from_rgb(56, 60, 70)
-                                            }),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.active_config_tab = tab;
-                                    }
-                                }
-                            });
+                                    (ConfigTab::Display, "Display & Themes"),
+                                ],
+                            );
 
-                            ui.separator();
-
-                            match self.active_config_tab {
+                            let body_h = ui.available_height();
+                            egui::Frame::none()
+                                .fill(pal.bg)
+                                .inner_margin(egui::Margin::symmetric(18.0, 12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_height((body_h - 24.0).max(100.0));
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("config_tab_content_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // Restore spacing after the outer left/About splitter zeroes item_spacing.x
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                                            ui.spacing_mut().interact_size.y = 20.0;
+                                            match self.active_config_tab {
                                 ConfigTab::General => {
                                     ui.heading("Default Directories");
                                     ui.label(
@@ -282,7 +226,7 @@ impl RophSynthApp {
                                         {
                                             self.prompt_unsaved_demo = true;
                                         } else {
-                                            self.show_config_window = false;
+                                            self.active_tab = ActiveTab::Mixer;
                                             self.load_default_demo_session();
                                         }
                                     }
@@ -850,10 +794,314 @@ impl RophSynthApp {
                                 }
 
                                 ConfigTab::Display => {
-                                    ui.heading("MIDI Visualizer LEDs");
-                                    ui.add_space(4.0);
+                                    modern_section_header(
+                                        ui,
+                                        &pal,
+                                        "Colors & Themes",
+                                        Some("Themes save individually as .json files in %APPDATA%\\rSynth\\themes\\."),
+                                    );
+
+                                    let active_idx = self.active_theme_index();
+                                    let active_name = self
+                                        .themes
+                                        .get(active_idx)
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_else(|| "Midnight Studio".to_string());
+                                    let active_is_builtin = self
+                                        .themes
+                                        .get(active_idx)
+                                        .map(|t| t.built_in)
+                                        .unwrap_or(true);
+
+                                    let mut theme_changed = false;
+                                    let mut select_theme_name: Option<String> = None;
+                                    let mut delete_active_theme = false;
+
+                                    // Row 1: Theme selector + Open Folder + Delete Theme
                                     ui.horizontal(|ui| {
-                                        ui.label("Note LED Fade (ms):");
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new("Theme:")
+                                                .size(11.5)
+                                                .color(pal.text_muted),
+                                        );
+                                        egui::ComboBox::from_id_salt("rsynth_theme_selector")
+                                            .selected_text(&active_name)
+                                            .width(210.0)
+                                            .show_ui(ui, |ui| {
+                                                for t in &self.themes {
+                                                    let label = if t.built_in {
+                                                        format!("{} (Built-in)", t.name)
+                                                    } else {
+                                                        t.name.clone()
+                                                    };
+                                                    if ui
+                                                        .selectable_label(
+                                                            t.name == active_name,
+                                                            label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        select_theme_name = Some(t.name.clone());
+                                                    }
+                                                }
+                                            });
+
+                                        if vector_folder_button(
+                                            ui,
+                                            &pal,
+                                            &format!(
+                                                "Open themes folder:\n{}",
+                                                Theme::themes_dir().display()
+                                            ),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_folder_in_file_manager(&Theme::themes_dir());
+                                        }
+
+                                        ui.add_enabled_ui(!active_is_builtin, |ui| {
+                                            if modern_secondary_button(
+                                                ui,
+                                                &pal,
+                                                "Delete Theme",
+                                                Vec2::new(96.0, 24.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                delete_active_theme = true;
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(4.0);
+
+                                    // Row 2: New custom theme name + Create Custom Copy + Reload from disk
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_sized(
+                                            [258.0, 24.0],
+                                            egui::TextEdit::singleline(&mut self.new_theme_name)
+                                                .hint_text("New custom theme name..."),
+                                        );
+                                        if modern_primary_button(
+                                            ui,
+                                            &pal,
+                                            "Create Custom Copy",
+                                            Vec2::new(136.0, 24.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            let raw_name = self.new_theme_name.trim().to_string();
+                                            if raw_name.is_empty() {
+                                                self.theme_status_notice =
+                                                    Some("Enter a name for your custom theme.".to_string());
+                                            } else if self
+                                                .themes
+                                                .iter()
+                                                .any(|t| t.name.eq_ignore_ascii_case(&raw_name))
+                                            {
+                                                self.theme_status_notice = Some(format!(
+                                                    "Theme '{}' already exists.",
+                                                    raw_name
+                                                ));
+                                            } else {
+                                                let base_colors = self.active_theme_colors();
+                                                let custom = Theme {
+                                                    name: raw_name.clone(),
+                                                    built_in: false,
+                                                    colors: base_colors,
+                                                };
+                                                match custom.save_theme_file() {
+                                                    Ok(_) => {
+                                                        self.themes.push(custom);
+                                                        self.config.active_theme_name =
+                                                            raw_name.clone();
+                                                        self.new_theme_name.clear();
+                                                        self.theme_status_notice = Some(format!(
+                                                            "Saved custom theme '{}'.",
+                                                            raw_name
+                                                        ));
+                                                        config_dirty = true;
+                                                        theme_changed = true;
+                                                    }
+                                                    Err(err) => {
+                                                        self.theme_status_notice = Some(err);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if modern_secondary_button(
+                                            ui,
+                                            &pal,
+                                            "Reload",
+                                            Vec2::new(62.0, 24.0),
+                                        )
+                                        .on_hover_text("Reload theme JSON files from disk")
+                                        .clicked()
+                                        {
+                                            self.themes = Theme::load_themes_from_disk();
+                                            self.theme_status_notice =
+                                                Some("Reloaded themes from disk.".to_string());
+                                            theme_changed = true;
+                                        }
+                                    });
+
+                                    if let Some(msg) = &self.theme_status_notice {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .size(10.5)
+                                                .color(pal.accent_hover),
+                                        );
+                                    } else if active_is_builtin {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Built-in theme: tweaks preview live — click Create Custom Copy to save as your own .json file.",
+                                            )
+                                            .size(10.5)
+                                            .color(pal.text_muted),
+                                        );
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    // 2-Column Color Swatch Grid matching Rabit's Copy/Paste style
+                                    let mut colors_edited = false;
+                                    if let Some(theme) = self.themes.get_mut(active_idx) {
+                                        ui.columns(2, |cols| {
+                                            cols[0].vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Window Chrome")
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(pal.text_muted),
+                                                );
+                                                ui.add_space(2.0);
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Chrome Background",
+                                                    &mut theme.colors.chrome_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Chrome Surface",
+                                                    &mut theme.colors.chrome_surface, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Chrome Border",
+                                                    &mut theme.colors.chrome_border, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Chrome Text",
+                                                    &mut theme.colors.chrome_text, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Accent / Selection",
+                                                    &mut theme.colors.accent, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Workspace Backdrop",
+                                                    &mut theme.colors.panel_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "LCD Background",
+                                                    &mut theme.colors.lcd_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "LCD Text",
+                                                    &mut theme.colors.lcd_text, 128.0,
+                                                );
+                                            });
+                                            cols[1].vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Mixer Console & LEDs")
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(pal.text_muted),
+                                                );
+                                                ui.add_space(2.0);
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Console Background",
+                                                    &mut theme.colors.console_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Strip Surface",
+                                                    &mut theme.colors.strip_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Strip Border",
+                                                    &mut theme.colors.strip_border, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Strip Text",
+                                                    &mut theme.colors.strip_text, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Channel Header",
+                                                    &mut theme.colors.ch_header_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "VSTi Header",
+                                                    &mut theme.colors.vsti_header_bg, 128.0,
+                                                );
+                                                colors_edited |= modern_color_row(
+                                                    ui, ctx, &pal, "Active LED / Signal",
+                                                    &mut theme.colors.led_active, 128.0,
+                                                );
+                                            });
+                                        });
+
+                                        if colors_edited {
+                                            theme_changed = true;
+                                            if !theme.built_in {
+                                                match theme.save_theme_file() {
+                                                    Ok(_) => {
+                                                        self.theme_status_notice = Some(format!(
+                                                            "Updated '{}'.",
+                                                            theme.name
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        self.theme_status_notice = Some(err);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(new_name) = select_theme_name {
+                                        self.config.active_theme_name = new_name;
+                                        self.theme_status_notice = None;
+                                        config_dirty = true;
+                                        theme_changed = true;
+                                    }
+
+                                    if delete_active_theme && !active_is_builtin {
+                                        let _ = Theme::delete_theme_file(&active_name);
+                                        self.themes.retain(|t| t.name != active_name);
+                                        self.config.active_theme_name = self
+                                            .themes
+                                            .first()
+                                            .map(|t| t.name.clone())
+                                            .unwrap_or_else(|| "Midnight Studio".to_string());
+                                        self.theme_status_notice =
+                                            Some(format!("Deleted theme '{}'.", active_name));
+                                        config_dirty = true;
+                                        theme_changed = true;
+                                    }
+
+                                    if theme_changed {
+                                        self.apply_active_theme(ctx);
+                                    }
+
+                                    ui.add_space(10.0);
+                                    modern_section_header(ui, &pal, "MIDI Visualizer LEDs", None);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Note LED Fade (ms):")
+                                                .color(pal.text_muted),
+                                        );
                                         if ui
                                             .add(
                                                 egui::DragValue::new(&mut self.config.note_fade_ms)
@@ -873,9 +1121,12 @@ impl RophSynthApp {
                                         }
                                     });
 
-                                    ui.add_space(6.0);
+                                    ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        ui.label("Dim long notes after");
+                                        ui.label(
+                                            egui::RichText::new("Dim long notes after")
+                                                .color(pal.text_muted),
+                                        );
                                         if ui
                                             .add(
                                                 egui::DragValue::new(
@@ -895,7 +1146,9 @@ impl RophSynthApp {
                                                 Ordering::Relaxed,
                                             );
                                         }
-                                        ui.label("ms, by");
+                                        ui.label(
+                                            egui::RichText::new("ms, by").color(pal.text_muted),
+                                        );
                                         if ui
                                             .add(
                                                 egui::DragValue::new(
@@ -915,25 +1168,49 @@ impl RophSynthApp {
                                                 Ordering::Relaxed,
                                             );
                                         }
-                                        ui.label("%");
+                                        ui.label(egui::RichText::new("%").color(pal.text_muted));
                                     });
+
+                                    ui.add_space(10.0);
+                                    modern_section_header(ui, &pal, "Floating Windows", None);
+                                    if ui
+                                        .checkbox(
+                                            &mut self.config.detach_tool_windows,
+                                            "Detach FX racks & scratch pads into native OS windows",
+                                        )
+                                        .on_hover_text(
+                                            "Opens Effects Racks and Channel Scratch Pads in native OS windows so they can be dragged outside the main rSynth window. Uses standard OS title bars and normal window layering so VST2 plugin GUIs remain accessible. Uncheck to keep them embedded inside the main window.",
+                                        )
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
                                 }
-                            }
-                        });
+                                            } // match self.active_config_tab
+                                        }); // ScrollArea
+                                }); // Frame
+                        },
+                    );
 
-                        ui.separator();
+                    // Crisp vertical hairline divider between settings & About panel
+                    let (div_r, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, total_h), egui::Sense::hover());
+                    ui.painter().rect_filled(div_r, Rounding::ZERO, pal.border_subtle);
 
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(225.0, 435.0),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
-                                ui.set_width(225.0);
-                                ui.add_space(6.0);
+                    // RIGHT: Rabit-matched About Panel
+                    egui::Frame::none()
+                        .fill(pal.header_bg)
+                        .inner_margin(egui::Margin::symmetric(18.0, 22.0))
+                        .show(ui, |ui| {
+                            ui.set_width((about_w - 36.0).max(160.0));
+                            ui.set_min_height((total_h - 44.0).max(120.0));
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                                ui.add_space(16.0);
                                 let logo_resp = ui
                                     .add(
                                         egui::Image::new((
                                             logo_tex.id(),
-                                            Vec2::new(112.0, 112.0),
+                                            Vec2::new(124.0, 124.0),
                                         ))
                                         .sense(egui::Sense::click()),
                                     )
@@ -942,14 +1219,14 @@ impl RophSynthApp {
                                 if logo_resp.clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab("https://roph.eu"));
                                 }
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
                                 let title_resp = ui
                                     .add(
                                         egui::Label::new(
                                             egui::RichText::new(format!("rSynth {}", APP_VERSION))
-                                                .size(16.0)
+                                                .size(18.0)
                                                 .strong()
-                                                .color(Color32::WHITE),
+                                                .color(pal.text),
                                         )
                                         .sense(egui::Sense::click()),
                                     )
@@ -958,63 +1235,63 @@ impl RophSynthApp {
                                 if title_resp.clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab("https://roph.eu"));
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "A 16-bus SoundFont (.sf2/.sf3) workstation, MIDI player, and hardware-style mixing console with per-channel DSP, VST2 hosting, and SoundFont inspection.",
                                     )
                                     .size(11.5)
-                                    .color(Color32::from_rgb(195, 205, 220)),
+                                    .color(pal.text_muted),
                                 );
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "Made in homage to VSampler and Vanbasco.",
                                     )
                                     .size(11.5)
-                                    .color(Color32::from_rgb(210, 220, 235)),
+                                    .color(pal.text),
                                 );
-                                ui.add_space(6.0);
+                                ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.label(
                                         egui::RichText::new("TabIt support thanks to ")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(180, 192, 210)),
+                                            .color(pal.text_muted),
                                     );
                                     ui.hyperlink_to(
                                         egui::RichText::new("Brenton Bostick")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(110, 195, 255)),
+                                            .color(pal.accent_hover),
                                         "https://github.com/bostick/tabit-file-format",
                                     );
                                     ui.label(
                                         egui::RichText::new("'s research.")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(180, 192, 210)),
+                                            .color(pal.text_muted),
                                     );
                                 });
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.label(
                                         egui::RichText::new("Embedded SoundFont: ")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(180, 192, 210)),
+                                            .color(pal.text_muted),
                                     );
                                     ui.hyperlink_to(
                                         egui::RichText::new("GeneralUser GS")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(110, 195, 255)),
+                                            .color(pal.accent_hover),
                                         "https://www.schristiancollins.com/generaluser",
                                     );
                                     ui.label(
                                         egui::RichText::new(".")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(180, 192, 210)),
+                                            .color(pal.text_muted),
                                     );
                                 });
-                                ui.add_space(4.0);
+                                ui.add_space(10.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.label(
@@ -1022,12 +1299,12 @@ impl RophSynthApp {
                                             "Get new versions, source code and help at ",
                                         )
                                         .size(11.0)
-                                        .color(Color32::from_rgb(180, 192, 210)),
+                                        .color(pal.text_muted),
                                     );
                                     ui.hyperlink_to(
                                         egui::RichText::new("Github")
                                             .size(11.0)
-                                            .color(Color32::from_rgb(110, 195, 255)),
+                                            .color(pal.accent_hover),
                                         "https://github.com/Roph/rSynth",
                                     );
                                 });
@@ -1041,23 +1318,75 @@ impl RophSynthApp {
                                             )
                                             .size(10.5)
                                             .italics()
-                                            .color(Color32::from_rgb(160, 175, 195)),
+                                            .color(pal.text_muted),
                                         );
                                     },
                                 );
-                            },
-                        );
-                    });
-
-                    if config_dirty {
-                        self.config.save();
-                    }
+                            });
+                        });
                 });
 
+                if config_dirty {
+                    self.config.save();
+                }
+            });
+    }
+
+    // ========================================================================
+    // STARTUP / EXIT / CONFIRMATION MODAL POPUPS
+    // ========================================================================
+    pub(crate) fn render_modal_popups(&mut self, ctx: &egui::Context) {
+        let pal = self.active_palette();
+        // DEBUG LOG CONSOLE WINDOW
+        if self.shared.debug.is_enabled() && self.show_debug_window {
+            let mut open = true;
+            egui::Window::new("rSynth Debug Log (rSynth Debug.log)")
+                .open(&mut open)
+                .default_width(680.0)
+                .default_height(260.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if modern_secondary_button(ui, &pal, "Clear Log", Vec2::new(72.0, 22.0))
+                            .clicked()
+                        {
+                            self.shared.debug.clear();
+                        }
+                        if modern_secondary_button(ui, &pal, "Copy All", Vec2::new(72.0, 22.0))
+                            .clicked()
+                        {
+                            let txt = self.shared.debug.snapshot_lines().join("\n");
+                            ctx.copy_text(txt);
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Logs MIDI Note-On, zone-safe velocity scaling, SoundFont attenuation, and render peaks.",
+                            )
+                            .size(11.0)
+                            .color(pal.text_muted),
+                        );
+                    });
+                    ui.separator();
+                    let lines = self.shared.debug.snapshot_lines();
+                    egui::ScrollArea::vertical()
+                        .id_salt("debug_log_scroll")
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.label(
+                                    egui::RichText::new(line)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.led_active),
+                                );
+                            }
+                        });
+                });
             if !open {
-                self.show_config_window = false;
+                self.show_debug_window = false;
             }
         }
+        let _ = Stroke::NONE;
 
         // Startup Prompt when "debug": true was manually enabled in rSynth Config.json
         if self.prompt_debug_enabled {
@@ -1277,12 +1606,12 @@ impl RophSynthApp {
                                 self.save_session_to_path(p);
                             }
                             self.prompt_unsaved_demo = false;
-                            self.show_config_window = false;
+                            self.active_tab = ActiveTab::Mixer;
                             self.load_default_demo_session();
                         }
                         if ui.button("Load Demo Without Saving").clicked() {
                             self.prompt_unsaved_demo = false;
-                            self.show_config_window = false;
+                            self.active_tab = ActiveTab::Mixer;
                             self.load_default_demo_session();
                         }
                         if ui.button("Cancel").clicked() {
@@ -1320,15 +1649,7 @@ impl RophSynthApp {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Reset Everything")
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(122, 30, 38)),
-                            )
+                        if modern_danger_button(ui, &pal, "Reset Everything", Vec2::new(118.0, 24.0))
                             .clicked()
                         {
                             self.prompt_reset_all = false;

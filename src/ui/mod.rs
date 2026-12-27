@@ -4,6 +4,7 @@ pub(crate) mod fx_windows;
 pub(crate) mod midi_player;
 pub(crate) mod mixer;
 pub(crate) mod sf2_explorer;
+pub(crate) mod widgets;
 
 use std::sync::atomic::Ordering;
 
@@ -11,6 +12,10 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, V
 
 use crate::config::*;
 use crate::midi_engine::AudioCmd;
+use crate::ui::widgets::{
+    draw_window_close_icon, draw_window_minimize_icon, modern_danger_button,
+    modern_secondary_button,
+};
 use crate::RophSynthApp;
 
 impl RophSynthApp {
@@ -861,91 +866,245 @@ impl RophSynthApp {
     }
 
     // ========================================================================
-    // TOP TOOLBAR
+    // RABIT-STYLE BORDERLESS TITLE BAR (LOGO + TABS + DRAG + WINDOW CONTROLS)
     // ========================================================================
-    pub(crate) fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let top_resp = egui::TopBottomPanel::top("top_bar")
-            .exact_height(30.0)
+    pub(crate) fn render_title_bar(&mut self, ctx: &egui::Context) {
+        let pal = self.active_palette();
+        let logo_tex = self.ensure_logo_texture(ctx);
+        let bar_h = 32.0;
+
+        egui::TopBottomPanel::top("rsynth_title_bar")
+            .exact_height(bar_h)
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(32, 35, 42))
-                    .inner_margin(egui::Margin::symmetric(8.0, 3.0)),
+                    .fill(pal.bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(bar_rect.width(), bar_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(10.0);
+
+                        // Brand logo + "rSynth" (draggable)
+                        let brand_font = FontId::proportional(14.5);
+                        let brand_galley = ui.painter().layout_no_wrap(
+                            "rSynth".to_string(),
+                            brand_font,
+                            pal.text,
+                        );
+                        let logo_size = 20.0;
+                        let logo_gap = 7.0;
+                        let brand_w = logo_size + logo_gap + brand_galley.size().x + 16.0;
+                        let (brand_r, brand_resp) =
+                            ui.allocate_exact_size(Vec2::new(brand_w, bar_h), Sense::drag());
+                        if brand_resp.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        let mut x_cur = brand_r.left();
+                        let img_rect = Rect::from_center_size(
+                            Pos2::new(x_cur + logo_size * 0.5, bar_rect.center().y),
+                            Vec2::splat(logo_size),
+                        );
+                        ui.painter().image(
+                            logo_tex.id(),
+                            img_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        x_cur += logo_size + logo_gap;
+                        let text_pos =
+                            Pos2::new(x_cur, bar_rect.center().y - brand_galley.size().y * 0.5);
+                        ui.painter()
+                            .galley(text_pos, brand_galley.clone(), pal.text);
+                        ui.painter()
+                            .galley(Pos2::new(text_pos.x + 0.4, text_pos.y), brand_galley, pal.text);
+
+                        // Navigation tabs replacing Rabit's top-bar menus (full-height, top accent bar, vertically centered)
+                        let tabs_scope = ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), bar_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (tab, label) in [
+                                    (ActiveTab::Mixer, "Mixer"),
+                                    (ActiveTab::Sf2Explorer, "SF"),
+                                    (ActiveTab::MidiPlayer, "MIDI"),
+                                    (ActiveTab::Config, "Config"),
+                                ] {
+                                    let active = self.active_tab == tab;
+                                    let fg = if active { pal.text } else { pal.text_muted };
+                                    let galley = ui.painter().layout_no_wrap(
+                                        label.to_string(),
+                                        FontId::proportional(13.0),
+                                        fg,
+                                    );
+                                    let tab_w = (galley.size().x + 26.0).max(52.0);
+                                    let (tab_r, tab_resp) = ui.allocate_exact_size(
+                                        Vec2::new(tab_w, bar_h),
+                                        Sense::click(),
+                                    );
+                                    if ui.is_rect_visible(tab_r) {
+                                        let p = ui.painter();
+                                        if active {
+                                            p.rect_filled(tab_r, Rounding::ZERO, pal.surface);
+                                            p.rect_filled(
+                                                Rect::from_min_max(
+                                                    tab_r.left_top(),
+                                                    Pos2::new(tab_r.right(), tab_r.top() + 2.5),
+                                                ),
+                                                Rounding::ZERO,
+                                                pal.accent,
+                                            );
+                                            p.rect_filled(
+                                                Rect::from_min_max(
+                                                    Pos2::new(tab_r.left(), tab_r.bottom() - 1.5),
+                                                    tab_r.right_bottom(),
+                                                ),
+                                                Rounding::ZERO,
+                                                pal.accent,
+                                            );
+                                        } else if tab_resp.hovered() {
+                                            p.rect_filled(
+                                                tab_r,
+                                                Rounding::ZERO,
+                                                Color32::from_rgba_unmultiplied(
+                                                    pal.surface.r(),
+                                                    pal.surface.g(),
+                                                    pal.surface.b(),
+                                                    150,
+                                                ),
+                                            );
+                                        }
+                                        let text_fg = if active || tab_resp.hovered() {
+                                            pal.text
+                                        } else {
+                                            pal.text_muted
+                                        };
+                                        let pos = Pos2::new(
+                                            tab_r.center().x - galley.size().x * 0.5,
+                                            bar_rect.center().y - galley.size().y * 0.5 + 0.5,
+                                        );
+                                        p.galley(pos, galley.clone(), text_fg);
+                                        if active {
+                                            p.galley(Pos2::new(pos.x + 0.3, pos.y), galley, text_fg);
+                                        }
+                                    }
+                                    if tab_resp.clicked() {
+                                        self.active_tab = tab;
+                                        if tab == ActiveTab::Config {
+                                            self.refresh_audio_devices();
+                                            self.refresh_midi_ports(false);
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let tabs_right_x = tabs_scope.response.rect.right();
+
+                        // Window control buttons right-aligned (Minimize, Close)
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+
+                            let (close_r, close_resp) =
+                                ui.allocate_exact_size(Vec2::new(40.0, bar_h), Sense::click());
+                            if close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_r,
+                                    Rounding::ZERO,
+                                    Color32::from_rgb(0xDC, 0x26, 0x26),
+                                );
+                            }
+                            draw_window_close_icon(
+                                ui.painter(),
+                                close_r.center(),
+                                if close_resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    pal.text
+                                },
+                            );
+                            if close_resp.on_hover_text("Close").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+
+                            let (min_r, min_resp) =
+                                ui.allocate_exact_size(Vec2::new(38.0, bar_h), Sense::click());
+                            if min_resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(min_r, Rounding::ZERO, pal.surface);
+                            }
+                            draw_window_minimize_icon(ui.painter(), min_r.center(), pal.text);
+                            if min_resp.on_hover_text("Minimize").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+
+                            // Remaining draggable center region displaying ONLY active profile/session name (blank if none)
+                            let drag_w = (min_r.left() - tabs_right_x).max(0.0);
+                            if drag_w > 8.0 {
+                                let (drag_r, drag_resp) =
+                                    ui.allocate_exact_size(Vec2::new(drag_w, bar_h), Sense::drag());
+                                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                }
+                                if let Some(s_name) = &self.session_name {
+                                    if !s_name.trim().is_empty() {
+                                        let tg = ui.painter().layout_no_wrap(
+                                            s_name.clone(),
+                                            FontId::proportional(12.0),
+                                            pal.text_muted,
+                                        );
+                                        let cx = bar_rect.center().x.clamp(
+                                            drag_r.left() + tg.size().x * 0.5 + 8.0,
+                                            (drag_r.right() - tg.size().x * 0.5 - 8.0)
+                                                .max(drag_r.left() + tg.size().x * 0.5 + 8.0),
+                                        );
+                                        let pos = Pos2::new(
+                                            cx - tg.size().x * 0.5,
+                                            bar_rect.center().y - tg.size().y * 0.5 + 0.5,
+                                        );
+                                        if drag_r.width() >= tg.size().x + 16.0 {
+                                            ui.painter().galley(pos, tg, pal.text_muted);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    // ========================================================================
+    // TOP TOOLBAR (SOUNDFONT / SESSION / MIDI STATUS / SAMPLE RATE)
+    // ========================================================================
+    pub(crate) fn render_top_bar(&mut self, ctx: &egui::Context) {
+        let pal = self.active_palette();
+        let top_resp = egui::TopBottomPanel::top("top_bar")
+            .exact_height(32.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.header_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(8.0, 4.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let mixer_sel = self.active_tab == ActiveTab::Mixer;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Mixer")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(if mixer_sel {
-                                Color32::from_rgb(36, 118, 178)
-                            } else {
-                                Color32::from_rgb(56, 60, 70)
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = ActiveTab::Mixer;
-                    }
-
-                    let sf2_sel = self.active_tab == ActiveTab::Sf2Explorer;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("SF")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(if sf2_sel {
-                                Color32::from_rgb(36, 118, 178)
-                            } else {
-                                Color32::from_rgb(56, 60, 70)
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = ActiveTab::Sf2Explorer;
-                    }
-
-                    let midi_sel = self.active_tab == ActiveTab::MidiPlayer;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("MIDI")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(if midi_sel {
-                                Color32::from_rgb(36, 118, 178)
-                            } else {
-                                Color32::from_rgb(56, 60, 70)
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = ActiveTab::MidiPlayer;
-                    }
-
-                    ui.separator();
-
-                    let load_sf2_resp = ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("Load .SF2/3")
-                                .size(11.5)
-                                .color(Color32::WHITE),
-                        ))
-                        .on_hover_text(
-                            "Left-click: Browse for SoundFont (.sf2 / .sf3)\nRight-click: Load built-in GeneralUser GS",
-                        );
+                    let load_sf2_resp = modern_secondary_button(
+                        ui,
+                        &pal,
+                        "Load .SF2/3",
+                        Vec2::new(82.0, 22.0),
+                    )
+                    .on_hover_text(
+                        "Left-click: Browse for SoundFont (.sf2 / .sf3)\nRight-click: Load built-in GeneralUser GS",
+                    );
                     if load_sf2_resp.clicked() {
                         self.pending_file_dialog = Some(PendingFileDialog::LoadGlobalSf2);
                     }
@@ -964,75 +1123,33 @@ impl RophSynthApp {
                     let sf2_lbl_resp = ui.label(
                         egui::RichText::new(sf2_label)
                             .size(11.5)
-                            .color(Color32::from_rgb(200, 210, 224)),
+                            .color(pal.text_muted),
                     );
                     self.drop_zones.global_sf2_rect =
                         Some(load_sf2_resp.rect.union(sf2_lbl_resp.rect));
 
                     ui.separator();
 
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("Save Session")
-                                .size(11.5)
-                                .color(Color32::WHITE),
-                        ))
+                    if modern_secondary_button(ui, &pal, "Save Session", Vec2::new(86.0, 22.0))
                         .clicked()
                     {
                         self.pending_file_dialog = Some(PendingFileDialog::SaveSession);
                     }
 
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("Load Session")
-                                .size(11.5)
-                                .color(Color32::WHITE),
-                        ))
+                    if modern_secondary_button(ui, &pal, "Load Session", Vec2::new(86.0, 22.0))
                         .clicked()
                     {
                         self.pending_file_dialog = Some(PendingFileDialog::LoadSession);
                     }
 
-                    ui.separator();
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Config")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(if self.show_config_window {
-                                Color32::from_rgb(36, 118, 178)
-                            } else {
-                                Color32::from_rgb(56, 60, 70)
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.show_config_window = !self.show_config_window;
-                        if self.show_config_window {
-                            self.refresh_audio_devices();
-                            self.refresh_midi_ports(false);
-                        }
-                    }
-
                     if self.shared.debug.is_enabled() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Debug Log")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(if self.show_debug_window {
-                                    Color32::from_rgb(175, 110, 28)
-                                } else {
-                                    Color32::from_rgb(75, 62, 42)
-                                }),
-                            )
+                        ui.separator();
+                        let dbg_label = if self.show_debug_window {
+                            "Debug Log •"
+                        } else {
+                            "Debug Log"
+                        };
+                        if modern_secondary_button(ui, &pal, dbg_label, Vec2::new(74.0, 22.0))
                             .clicked()
                         {
                             self.show_debug_window = !self.show_debug_window;
@@ -1044,7 +1161,7 @@ impl RophSynthApp {
                             egui::RichText::new(format!("{} Hz", self.sample_rate as u32))
                                 .size(11.5)
                                 .strong()
-                                .color(Color32::from_rgb(90, 225, 245)),
+                                .color(pal.lcd_text),
                         );
 
                         ui.separator();
@@ -1062,14 +1179,14 @@ impl RophSynthApp {
                             ui.label(
                                 egui::RichText::new("MIDI: Local File")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(125, 232, 248)),
+                                    .color(pal.lcd_text),
                             );
                         } else if rabit_connected && !rabit_ignore && hw_port_name.is_some() {
                             let dev_name = hw_port_name.unwrap_or("MIDI Device");
                             ui.label(
                                 egui::RichText::new("MIDI: Mixed")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(175, 182, 195)),
+                                    .color(pal.text_muted),
                             )
                             .on_hover_text(format!("Listening to {} and Rabit", dev_name));
                         } else if rabit_connected {
@@ -1078,8 +1195,8 @@ impl RophSynthApp {
                             } else {
                                 "Listening to Rabit Direct Link"
                             };
-                            let prefix_col = Color32::from_rgb(175, 182, 195);
-                            let rabit_col = Color32::from_rgb(0xC7, 0x0C, 0xB1);
+                            let prefix_col = pal.text_muted;
+                            let rabit_col = Color32::from_rgb(0xE0, 0x28, 0xC0);
                             let font = FontId::proportional(11.0);
                             let prefix_galley = ui.painter().layout_no_wrap(
                                 "MIDI: ".to_string(),
@@ -1115,13 +1232,13 @@ impl RophSynthApp {
                             ui.label(
                                 egui::RichText::new(format!("MIDI: {}", dev_name))
                                     .size(11.0)
-                                    .color(Color32::from_rgb(175, 182, 195)),
+                                    .color(pal.text_muted),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new("MIDI: None")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(175, 182, 195)),
+                                    .color(pal.text_muted),
                             );
                         }
 
@@ -1138,11 +1255,7 @@ impl RophSynthApp {
                         ui.painter().circle_filled(
                             led_rect.center(),
                             4.2,
-                            if g_active {
-                                Color32::from_rgb(55, 245, 145)
-                            } else {
-                                Color32::from_rgb(42, 52, 48)
-                            },
+                            if g_active { pal.led_active } else { pal.led_idle },
                         );
                     });
                 });
@@ -1196,18 +1309,19 @@ impl RophSynthApp {
     }
 
     // ========================================================================
-    // BOTTOM TELEMETRY & MIDI PANIC STATUS BAR (SHARED BY MIXER & MIDI TABS)
+    // BOTTOM TELEMETRY & MIDI PANIC STATUS BAR (SHARED BY ALL TABS)
     // ========================================================================
     pub(crate) fn render_bottom_status_bar(&mut self, ctx: &egui::Context) {
         self.telemetry.poll();
+        let pal = self.active_palette();
 
         egui::TopBottomPanel::bottom("mixer_status_bar")
-            .exact_height(24.0)
+            .exact_height(26.0)
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(30, 33, 40))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(55, 60, 70)))
-                    .inner_margin(egui::Margin::symmetric(10.0, 2.0)),
+                    .fill(pal.footer_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(10.0, 3.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1217,34 +1331,25 @@ impl RophSynthApp {
                         egui::RichText::new(format!("CPU: {:.1}%", self.telemetry.cpu_percent))
                             .size(11.0)
                             .monospace()
-                            .color(Color32::from_rgb(155, 225, 180)),
+                            .color(pal.led_active),
                     );
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("Memory: {:.1} MB", self.telemetry.ram_mb))
                             .size(11.0)
                             .monospace()
-                            .color(Color32::from_rgb(145, 205, 245)),
+                            .color(pal.accent_hover),
                     );
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("Polyphony: {} voices", poly))
                             .size(11.0)
                             .monospace()
-                            .color(Color32::from_rgb(240, 205, 130)),
+                            .color(pal.text_muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(4.0);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("MIDI Panic")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(145, 45, 55)),
-                            )
+                        ui.add_space(2.0);
+                        if modern_danger_button(ui, &pal, "MIDI Panic", Vec2::new(72.0, 18.0))
                             .on_hover_text(
                                 "Immediately silence all playing notes across all channels",
                             )

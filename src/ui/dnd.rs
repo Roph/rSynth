@@ -172,6 +172,7 @@ impl RophSynthApp {
                     }
                     ActiveTab::Sf2Explorer => Some(DropTarget::ExplorerSf2),
                     ActiveTab::MidiPlayer => Some(DropTarget::GlobalSf2),
+                    ActiveTab::Config => None,
                 }
             }
             DropFileKind::MidiOrTbt => {

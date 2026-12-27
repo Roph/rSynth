@@ -7,6 +7,7 @@ mod midi_engine;
 mod pipe;
 mod session;
 mod tbt;
+mod theme;
 mod ui;
 mod vst;
 
@@ -26,16 +27,18 @@ use crate::audio_io::{
     build_and_start_audio_stream, enumerate_audio_output_devices, is_asio_available,
 };
 use crate::config::*;
-use crate::dsp::{StereoGraphicEq12, StereoReverb};
+use crate::dsp::{ChannelExtraFx, StereoGraphicEq12, StereoReverb};
 use crate::midi_engine::{
     enumerate_midi_output_devices, parse_standard_midi_file, spawn_midi_out_worker, AudioCmd,
     AudioThreadDsp, LoadedMidiSong, MidiOutCmd, RepeatMode, Sf2Catalog,
 };
 use crate::pipe::{spawn_rabit_pipe_server, PipeControl};
 use crate::session::{
-    parse_vsampler_reverb_vfxb, AutosaveFileData, EqPresetData, MixerSessionData, ReverbPresetData,
-    VstPresetFileData,
+    parse_vsampler_reverb_vfxb, AutosaveFileData, ChorusPresetData, CompressorPresetData,
+    DistortionPresetData, EqPresetData, FlangerPresetData, FourTapDelayPresetData,
+    MixerSessionData, PhaserPresetData, ReverbPresetData, SimpleDelayPresetData, VstPresetFileData,
 };
+use crate::theme::{apply_theme_to_egui, Theme, ThemeColors, ThemePalette};
 use crate::ui::dnd::UiDropZones;
 use crate::vst::{verify_static_vst2_dll, TrackVstSlot, VstCapturedState, VstGuiManager};
 
@@ -145,10 +148,15 @@ pub(crate) struct RophSynthApp {
     pub(crate) pending_vfxb_import: Option<(usize, String, Vec<(String, ReverbPresetData)>)>,
 
     pub(crate) open_fx_drawer_ch: Option<usize>,
+    pub(crate) fx_drawer_tab: usize,
+    pub(crate) channel_scratchpads: [String; NUM_CHANNELS],
+    pub(crate) open_scratchpad_ch: [bool; NUM_CHANNELS],
     pub(crate) show_master_fx_drawer: bool,
     pub(crate) pending_file_dialog: Option<PendingFileDialog>,
-    pub(crate) show_config_window: bool,
     pub(crate) active_config_tab: ConfigTab,
+    pub(crate) themes: Vec<Theme>,
+    pub(crate) new_theme_name: String,
+    pub(crate) theme_status_notice: Option<String>,
     pub(crate) show_debug_window: bool,
     pub(crate) about_logo_texture: Option<egui::TextureHandle>,
     pub(crate) cc_src_input: usize,
@@ -217,6 +225,7 @@ impl RophSynthApp {
             debug_watch_ch: None,
             reverbs: std::array::from_fn(|_| StereoReverb::new(initial_sr)),
             eqs: std::array::from_fn(|_| StereoGraphicEq12::new(initial_sr)),
+            extra_fx: std::array::from_fn(|_| ChannelExtraFx::new(initial_sr)),
             channel_vsti: std::array::from_fn(|_| None),
             channel_vsts: std::array::from_fn(|_| Vec::new()),
             master_vsts: Vec::new(),
@@ -376,10 +385,21 @@ impl RophSynthApp {
             pending_vfxb_import: None,
             vst_gui_manager: VstGuiManager::new(),
             open_fx_drawer_ch: None,
+            fx_drawer_tab: 0,
+            channel_scratchpads: std::array::from_fn(|_| String::new()),
+            open_scratchpad_ch: [false; NUM_CHANNELS],
             show_master_fx_drawer: false,
             pending_file_dialog: None,
-            show_config_window: false,
             active_config_tab: ConfigTab::General,
+            themes: {
+                let mut loaded = Theme::load_themes_from_disk();
+                if loaded.is_empty() {
+                    loaded.push(Theme::midnight_studio());
+                }
+                loaded
+            },
+            new_theme_name: String::new(),
+            theme_status_notice: None,
             show_debug_window: debug_initial,
             about_logo_texture: None,
             cc_src_input: 91,
@@ -984,6 +1004,9 @@ impl RophSynthApp {
             for b in 0..12 {
                 c.eq_bands_db[b].store(f32_to_bits(0.0), Ordering::Relaxed);
             }
+            c.extra_fx.reset();
+            c.fx_order_bits
+                .store(pack_fx_order(DEFAULT_FX_ORDER), Ordering::Relaxed);
         };
 
         // Stop & clear MIDI playback and reset player transport parameters
@@ -1006,6 +1029,11 @@ impl RophSynthApp {
         self.unload_all_master_vsts();
         self.pending_vfxb_import = None;
         self.open_fx_drawer_ch = None;
+        self.fx_drawer_tab = 0;
+        for ch in 0..NUM_CHANNELS {
+            self.channel_scratchpads[ch].clear();
+        }
+        self.open_scratchpad_ch = [false; NUM_CHANNELS];
         self.show_master_fx_drawer = false;
 
         // Reset all 16 channel strips + Master strip to cold-open defaults
@@ -2062,6 +2090,109 @@ impl RophSynthApp {
                     self.load_eq_preset_from_path(ch, p);
                 }
             }
+            PendingFileDialog::SaveExtraFx { ch, kind } => {
+                if ch < NUM_CHANNELS {
+                    let suffix = kind.suffix();
+                    let filter_name = format!("{} Preset", kind.label());
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter(&filter_name, &[kind.ext()]);
+                    if let Some(dir) = &self.config.last_fx_dir {
+                        if !dir.trim().is_empty() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    if let Some(raw_p) = dlg.save_file() {
+                        let p = ensure_compound_extension(raw_p, &suffix);
+                        let ef = &self.shared.channels[ch].extra_fx;
+                        let json_res = match kind {
+                            ExtraFxKind::SimpleDelay => {
+                                serde_json::to_string_pretty(&SimpleDelayPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::FourTapDelay => {
+                                serde_json::to_string_pretty(&FourTapDelayPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::Compressor => {
+                                serde_json::to_string_pretty(&CompressorPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::Chorus => {
+                                serde_json::to_string_pretty(&ChorusPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::Flanger => {
+                                serde_json::to_string_pretty(&FlangerPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::Phaser => {
+                                serde_json::to_string_pretty(&PhaserPresetData::from_atomics(ef))
+                            }
+                            ExtraFxKind::Distortion => {
+                                serde_json::to_string_pretty(&DistortionPresetData::from_atomics(ef))
+                            }
+                        };
+                        if let Ok(json) = json_res {
+                            let _ = fs::write(&p, json);
+                            AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                            self.config.save();
+                        }
+                    }
+                }
+            }
+            PendingFileDialog::LoadExtraFx { ch, kind } => {
+                if ch < NUM_CHANNELS {
+                    let filter_name = format!("{} Preset", kind.label());
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter(&filter_name, &[kind.ext()]);
+                    if let Some(dir) = &self.config.last_fx_dir {
+                        if !dir.trim().is_empty() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    if let Some(p) = dlg.pick_file() {
+                        if let Ok(txt) = fs::read_to_string(&p) {
+                            let ef = &self.shared.channels[ch].extra_fx;
+                            let applied = match kind {
+                                ExtraFxKind::SimpleDelay => {
+                                    serde_json::from_str::<SimpleDelayPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::FourTapDelay => {
+                                    serde_json::from_str::<FourTapDelayPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::Compressor => {
+                                    serde_json::from_str::<CompressorPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::Chorus => {
+                                    serde_json::from_str::<ChorusPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::Flanger => {
+                                    serde_json::from_str::<FlangerPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::Phaser => {
+                                    serde_json::from_str::<PhaserPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                                ExtraFxKind::Distortion => {
+                                    serde_json::from_str::<DistortionPresetData>(&txt)
+                                        .map(|pr| pr.apply_to_atomics(ef))
+                                        .is_ok()
+                                }
+                            };
+                            if applied {
+                                AppConfig::populate_dir_if_empty(&mut self.config.last_fx_dir, &p);
+                                self.config.save();
+                            }
+                        }
+                    }
+                }
+            }
             PendingFileDialog::SaveChannelVstPreset { ch, slot_idx } => {
                 if let Some(info) = self.channel_vst_ui[ch].get(slot_idx).cloned() {
                     if let Some(st) = self.request_channel_vst_state(ch, info.id) {
@@ -2238,6 +2369,46 @@ impl RophSynthApp {
             }
         }
     }
+
+    pub(crate) fn active_theme_index(&self) -> usize {
+        self.themes
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(&self.config.active_theme_name))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn active_theme_colors(&self) -> ThemeColors {
+        self.themes
+            .get(self.active_theme_index())
+            .map(|t| t.colors.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn active_palette(&self) -> ThemePalette {
+        ThemePalette::from_colors(&self.active_theme_colors())
+    }
+
+    pub(crate) fn apply_active_theme(&self, ctx: &egui::Context) {
+        let colors = self.active_theme_colors();
+        apply_theme_to_egui(ctx, &colors);
+    }
+
+    pub(crate) fn ensure_logo_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.about_logo_texture
+            .get_or_insert_with(|| {
+                let (rgba, w, h) = load_embedded_logo_rgba();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &rgba,
+                );
+                ctx.load_texture(
+                    "rophsynth_about_logo",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .clone()
+    }
 }
 
 impl eframe::App for RophSynthApp {
@@ -2287,17 +2458,32 @@ impl eframe::App for RophSynthApp {
 
         self.drop_zones = UiDropZones::default();
 
+        let pal = self.active_palette();
+        self.render_title_bar(ctx);
         self.render_top_bar(ctx);
 
         match self.active_tab {
             ActiveTab::Mixer => self.render_mixer_tab(ctx),
             ActiveTab::Sf2Explorer => self.render_sf2_explorer_tab(ctx),
             ActiveTab::MidiPlayer => self.render_midi_player_tab(ctx),
+            ActiveTab::Config => self.render_config_tab(ctx),
         }
 
         self.render_popups(ctx);
         self.render_drag_and_drop_overlay(ctx);
         self.handle_dropped_files(ctx);
+
+        // Crisp 1px outer frame border for borderless window definition
+        let outer = ctx.screen_rect();
+        let border_painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("rsynth_borderless_frame"),
+        ));
+        border_painter.rect_stroke(
+            outer.shrink(0.5),
+            egui::Rounding::ZERO,
+            egui::Stroke::new(1.0_f32, pal.border),
+        );
 
         self.process_pending_file_dialog();
 
@@ -2393,9 +2579,10 @@ fn main() {
     let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&app_title)
-            .with_inner_size([972.0, 655.0])
-            .with_min_inner_size([972.0, 655.0])
-            .with_max_inner_size([972.0, 655.0])
+            .with_decorations(false)
+            .with_inner_size([972.0, 696.0])
+            .with_min_inner_size([972.0, 696.0])
+            .with_max_inner_size([972.0, 696.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(icon),
@@ -2419,15 +2606,11 @@ fn main() {
         &app_title,
         native_options,
         Box::new(|cc| {
-            // Lock UI to dark theme regardless of Windows Light/Dark mode setting
-            cc.egui_ctx.options_mut(|o| {
-                o.theme_preference = egui::ThemePreference::Dark;
-            });
-            cc.egui_ctx.set_theme(egui::Theme::Dark);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-
             match RophSynthApp::new() {
-                Ok(app) => Ok(Box::new(app)),
+                Ok(app) => {
+                    app.apply_active_theme(&cc.egui_ctx);
+                    Ok(Box::new(app))
+                }
                 Err(err_msg) => {
                     show_windows_error_dialog("rSynth Startup Error", &err_msg);
                     std::process::exit(1);

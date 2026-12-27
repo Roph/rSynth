@@ -9,10 +9,11 @@ impl RophSynthApp {
     // SF2 EXPLORER & VIRTUAL PIANO TAB
     // ========================================================================
     pub(crate) fn render_sf2_explorer_tab(&mut self, ctx: &egui::Context) {
+        let pal = self.active_palette();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 28, 36))
+                    .fill(pal.panel_bg)
                     .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
@@ -43,7 +44,7 @@ impl RophSynthApp {
                     ui.label(
                         egui::RichText::new(format!("Exploring: {}", exp_name))
                             .strong()
-                            .color(Color32::from_rgb(130, 225, 245)),
+                            .color(pal.lcd_text),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
