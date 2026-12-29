@@ -579,19 +579,25 @@ pub(crate) enum AudioCmd {
     },
     SetMidiOutEnabled(bool),
     SetSynthGain(f32),
+    SetInterpolation(Interpolation),
 }
 
 // ============================================================================
 // PER-CHANNEL SYNTH REBUILD HELPER
 // ============================================================================
-fn make_synth(sf: &Arc<SoundFont>, sample_rate_hz: f32, gain: f32) -> Synth {
+fn make_synth(
+    sf: &Arc<SoundFont>,
+    sample_rate_hz: f32,
+    gain: f32,
+    interpolation: Interpolation,
+) -> Synth {
     let mut synth = Synth::new(Settings {
         sample_rate: sample_rate_hz,
         polyphony: 256,
         channels: NUM_CHANNELS,
         gain: gain.clamp(0.05, 2.0),
         bank_select: BankSelect::Gs,
-        interpolation: Interpolation::Point4,
+        interpolation,
         reverb: true,
         chorus: true,
         limiter: false,
@@ -613,12 +619,13 @@ pub(crate) fn rebuild_channel_synth(
     cc7_arr: &[u8; NUM_CHANNELS],
     cc11_arr: &[u8; NUM_CHANNELS],
     synth_gain: f32,
+    synth_interpolation: Interpolation,
     shared_audio: &SharedMixerState,
     sample_rate_hz: f32,
 ) {
     let effective_sf2 = c_sf2s[ch].as_ref().or(g_sf2.as_ref());
     if let Some(sf2) = effective_sf2 {
-        let mut synth = make_synth(sf2, sample_rate_hz, synth_gain);
+        let mut synth = make_synth(sf2, sample_rate_hz, synth_gain, synth_interpolation);
         let _ = synth.process_midi_message(ch as u8, 0xB0, 7, cc7_arr[ch] & 0x7F);
         let _ = synth.process_midi_message(ch as u8, 0xB0, 11, cc11_arr[ch] & 0x7F);
 
@@ -947,6 +954,7 @@ pub(crate) struct AudioThreadDsp {
     pub(crate) cc7_val: [u8; NUM_CHANNELS],
     pub(crate) cc11_val: [u8; NUM_CHANNELS],
     pub(crate) synth_gain: f32,
+    pub(crate) synth_interpolation: Interpolation,
     pub(crate) active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) rabit_active_notes: [[bool; 128]; NUM_CHANNELS],
     pub(crate) audition_notes: [bool; 128],
@@ -993,7 +1001,12 @@ impl AudioThreadDsp {
     pub(crate) fn rebuild_audition_synth(&mut self) {
         self.audition_notes.fill(false);
         if let Some(sf2) = self.audition_sf2.as_ref() {
-            let mut synth = make_synth(sf2, self.sample_rate, self.synth_gain);
+            let mut synth = make_synth(
+                sf2,
+                self.sample_rate,
+                self.synth_gain,
+                self.synth_interpolation,
+            );
             let _ = synth.process_midi_message(0, 0xB0, 7, 127);
             let _ = synth.process_midi_message(0, 0xB0, 11, 127);
             let _ = synth.set_drum_channel(0, self.audition_bank == 128);
@@ -1026,6 +1039,7 @@ impl AudioThreadDsp {
                 &self.cc7_val,
                 &self.cc11_val,
                 self.synth_gain,
+                self.synth_interpolation,
                 shared_audio,
                 self.sample_rate,
             );
@@ -1539,6 +1553,7 @@ impl AudioThreadDsp {
                             &self.cc7_val,
                             &self.cc11_val,
                             self.synth_gain,
+                            self.synth_interpolation,
                             shared_audio,
                             sr_hz,
                         );
@@ -1583,6 +1598,7 @@ impl AudioThreadDsp {
                         &self.cc7_val,
                         &self.cc11_val,
                         self.synth_gain,
+                        self.synth_interpolation,
                         shared_audio,
                         sr_hz,
                     );
@@ -1604,6 +1620,7 @@ impl AudioThreadDsp {
                         &self.cc7_val,
                         &self.cc11_val,
                         self.synth_gain,
+                        self.synth_interpolation,
                         shared_audio,
                         sr_hz,
                     );
@@ -2076,6 +2093,17 @@ impl AudioThreadDsp {
                 }
                 if let Some(synth) = self.audition_synth.as_mut() {
                     synth.set_gain(g);
+                }
+            }
+            AudioCmd::SetInterpolation(interp) => {
+                self.synth_interpolation = interp;
+                for ch in 0..NUM_CHANNELS {
+                    if let Some(synth) = self.synths[ch].as_mut() {
+                        synth.set_interpolation(interp);
+                    }
+                }
+                if let Some(synth) = self.audition_synth.as_mut() {
+                    synth.set_interpolation(interp);
                 }
             }
         }

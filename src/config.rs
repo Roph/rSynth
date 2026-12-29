@@ -9,7 +9,7 @@ use std::time::Instant;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const APP_VERSION: &str = "2.9.0";
+pub(crate) const APP_VERSION: &str = "2.9.1";
 pub(crate) const NUM_CHANNELS: usize = 16;
 pub(crate) const SYNTH_GAIN: f32 = 0.4;
 pub(crate) const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
@@ -87,6 +87,46 @@ pub(crate) fn default_theme_name() -> String {
     "Midnight Studio".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(crate) enum SynthInterpolation {
+    None,
+    Linear,
+    #[default]
+    Point4,
+    Sinc7,
+}
+
+impl SynthInterpolation {
+    pub(crate) const ALL: [Self; 4] = [Self::None, Self::Linear, Self::Point4, Self::Sinc7];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "Nearest Neighbor",
+            Self::Linear => "Linear (2-point)",
+            Self::Point4 => "Cubic (4-point)",
+            Self::Sinc7 => "Windowed Sinc (7-point)",
+        }
+    }
+
+    pub(crate) fn short_desc(self) -> &'static str {
+        match self {
+            Self::None => "Sample-and-hold; gritty, retro aliasing on transposed notes.",
+            Self::Linear => "Straight line between adjacent samples; fast and slightly softer.",
+            Self::Point4 => "4-point cubic; balanced default with clean highs and low CPU.",
+            Self::Sinc7 => "7-point windowed sinc; cleanest transposition, slightly higher CPU.",
+        }
+    }
+
+    pub(crate) fn to_rsynth(self) -> rsynth_sf::Interpolation {
+        match self {
+            Self::None => rsynth_sf::Interpolation::None,
+            Self::Linear => rsynth_sf::Interpolation::Linear,
+            Self::Point4 => rsynth_sf::Interpolation::Point4,
+            Self::Sinc7 => rsynth_sf::Interpolation::Sinc7,
+        }
+    }
+}
+
 // ============================================================================
 // PERSISTENT APPLICATION CONFIG (rSynth Config.json) & AUTOSAVE
 // ============================================================================
@@ -118,6 +158,8 @@ pub(crate) struct AppConfig {
     pub(crate) note_dim_percent: u32,
     #[serde(default = "default_synth_gain")]
     pub(crate) synth_gain: f32,
+    #[serde(default)]
+    pub(crate) synth_interpolation: SynthInterpolation,
     #[serde(default)]
     pub(crate) use_asio: bool,
     #[serde(default)]
@@ -164,6 +206,7 @@ impl Default for AppConfig {
             note_dim_after_ms: 750,
             note_dim_percent: 60,
             synth_gain: SYNTH_GAIN,
+            synth_interpolation: SynthInterpolation::default(),
             use_asio: false,
             audio_output_device: None,
             audio_buffer_size: None,

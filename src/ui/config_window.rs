@@ -696,6 +696,59 @@ impl RophSynthApp {
                                                 .send(AudioCmd::SetSynthGain(SYNTH_GAIN));
                                         }
                                     });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let interp_tip = "Oscillator resampling algorithm used by rsynth-sf when transposing samples:\n\
+                                            • Nearest Neighbor — sample-and-hold; gritty, retro aliasing (great for classic chiptune/tracker feel).\n\
+                                            • Linear (2-point) — straight line between samples; lightweight and slightly softer.\n\
+                                            • Cubic (4-point) — default; balanced clarity and low CPU.\n\
+                                            • Windowed Sinc (7-point) — cleanest high-frequency response at a slight CPU cost.";
+                                        ui.add_sized(
+                                            [85.0, 20.0],
+                                            egui::Label::new("Interpolation:"),
+                                        )
+                                        .on_hover_text(interp_tip);
+                                        egui::ComboBox::from_id_salt("cfg_synth_interp_combo")
+                                            .selected_text(self.config.synth_interpolation.label())
+                                            .width(190.0)
+                                            .show_ui(ui, |ui| {
+                                                for mode in SynthInterpolation::ALL {
+                                                    let sel =
+                                                        self.config.synth_interpolation == mode;
+                                                    if ui
+                                                        .selectable_label(sel, mode.label())
+                                                        .on_hover_text(mode.short_desc())
+                                                        .clicked()
+                                                    {
+                                                        self.config.synth_interpolation = mode;
+                                                        config_dirty = true;
+                                                        let _ = self.audio_tx.send(
+                                                            AudioCmd::SetInterpolation(
+                                                                mode.to_rsynth(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(interp_tip);
+                                        if ui
+                                            .button("Reset")
+                                            .on_hover_text(
+                                                "Reset Interpolation to default (Cubic 4-point)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.config.synth_interpolation =
+                                                SynthInterpolation::Point4;
+                                            config_dirty = true;
+                                            let _ = self.audio_tx.send(
+                                                AudioCmd::SetInterpolation(
+                                                    SynthInterpolation::Point4.to_rsynth(),
+                                                ),
+                                            );
+                                        }
+                                    });
 
                                     ui.separator();
 

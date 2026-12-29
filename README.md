@@ -1,10 +1,10 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/Roph/rSynth/refs/heads/main/assets/logo.png" alt="rSynth Logo" />
 </p>
-<h1 align="center">rSynth</h1>
+<h1 align="center">rSynth 2.9.1</h1>
 
 <p align="center">
-  <strong>A fast retro standalone low-latency 16-bus Synthesizer, MIDI player, SoundFont explorer, and hardware-style mixing console.</strong>
+  <strong>A fast, retro standalone low-latency 16-bus Synthesizer, MIDI player, SoundFont explorer, and hardware-style mixer.</strong>
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 
 ## Overview
 
-**rSynth** runs **16 discrete, bespoke rust SoundFont synth engines in parallel**, plus a dedicated audition engine for browsing SoundFonts v2/v3 files. Incoming MIDI flows through independent per-channel DSP chains with native multi-algorithm reverb and EQ, along with per-channel and global VST2 effect plugin racks. For instruments, rSynth support SF2, SF3 and VST2is.
+**rSynth** runs **16 discrete, bespoke SoundFont synth engines in parallel**, plus a dedicated audition engine for browsing SoundFont v2/v3 files. Incoming MIDI flows through per-channel DSP chains with 9 native effects, along with per-channel and global VST2 effect plugin racks. For instruments, rSynth supports SF2, SF3 and VST2is.
 
 ---
 
@@ -23,7 +23,7 @@
 
 
 <p align="center">
- <img width="974" height="687" alt="image" src="https://github.com/user-attachments/assets/3cdebc9f-fe18-4623-9a8a-391a2e9de35a" />
+ <img width="972" height="696" alt="image" src="https://github.com/user-attachments/assets/293ed68e-b49f-4418-bf27-d94c60c0ef4d" />
 </p>
 
 - **16-Channel Mixer**
@@ -33,7 +33,7 @@
 
  
 <p align="center">
-<img width="974" height="687" alt="image" src="https://github.com/user-attachments/assets/7619a4b7-4596-4cdc-a00a-9faf4b15b116" />
+<img width="972" height="696" alt="image" src="https://github.com/user-attachments/assets/cd2e20a2-44f1-4cf0-abb3-ebc4b550ff7a" />
 </p>
   
 - **Multi-SoundFont Routing & SF2/SF3 Explorer**
@@ -41,16 +41,16 @@
   - rSynth comes with the impressive [GeneralUser GS](https://www.schristiancollins.com/generaluser) Soundfont embedded, along with a demo session.
   - Browse any SoundFont in the **SF Explorer** Patch × Bank grid, view active key zones, audition on a velocity-sensitive virtual keyboard, and assign selected instruments directly to channels – playing instruments from multiple SFs simultaneously is possible.
 - **Per-Track DSP & 64-Bit VST2 Effect Hosting**
-  - **4-Algorithm Stereo Reverb, 12-Band Stereo Graphic EQ & Sequential 64-Bit VST2 Racks**. All effects can be saved as presets or copied in their current state to other/all channels. For VSTs, this automatically spawns a cloned VST on the destination channel(s).
+  - **4-Algorithm Reverb, 12-Band Graphic EQ, Sequential 64-Bit VST2 Racks**. Also included are a native Simple/4 Tap delay, Compressor, Chorus, Flanger, Phaser and Distorter. All effects can be saved as presets or copied in their current state to other/all channels. For VSTs, this automatically spawns a cloned VST on the destination. channel(s).
 
  
 <p align="center">
-<img width="974" height="687" alt="image" src="https://github.com/user-attachments/assets/27e21d7d-b3f5-4a18-a57f-163a66335ff5" />
+<img width="972" height="696" alt="image" src="https://github.com/user-attachments/assets/3a067a1b-721e-4f5f-804e-9b2c823620ca" />
 </p>
 
-- **Built-In MIDI & Native TabIt Player**
+- **Built-In MIDI & TabIt Player**
   - Play `.mid`, `.midi`, and `.tbt` files directly with a built-in playlist. Some MIDIs are bundled to get you listening immediately.
-  - Live **16-track note LED piano visualizer**, made in homage to Vanbasco’s Karaoke Player’s MIDI display.
+  - Live **16-track note LED piano visualizer**, made in homage to Vanbasco Karaoke Player’s MIDI display.
   - Tabit to MIDI file conversion is supported; right-click any `.tbt` in the playlist.
   - Synth bypass: use rSynth entirely as just a standalone MIDI/TabIt player and route the output to your own MIDI software/device.
 - **Audio I/O, Recording & Workflow**

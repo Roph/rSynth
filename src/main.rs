@@ -32,7 +32,9 @@ use crate::midi_engine::{
     enumerate_midi_output_devices, parse_standard_midi_file, spawn_midi_out_worker, AudioCmd,
     AudioThreadDsp, LoadedMidiSong, MidiOutCmd, RepeatMode, Sf2Catalog,
 };
-use crate::pipe::{spawn_rabit_pipe_server, PipeControl};
+use crate::pipe::{
+    acquire_single_instance_or_forward, spawn_rabit_pipe_server, PipeControl, SingleInstanceMsg,
+};
 use crate::session::{
     parse_vsampler_reverb_vfxb, AutosaveFileData, ChorusPresetData, CompressorPresetData,
     DistortionPresetData, EqPresetData, FlangerPresetData, FourTapDelayPresetData,
@@ -97,6 +99,7 @@ pub(crate) struct RophSynthApp {
     pub(crate) _midi_conn: Option<MidiInputConnection<()>>,
     pub(crate) midi_tx: Sender<IncomingMidiEvent>,
     pub(crate) pipe_control: PipeControl,
+    pub(crate) single_instance_rx: Receiver<SingleInstanceMsg>,
 
     pub(crate) active_tab: ActiveTab,
     pub(crate) embedded_sf_cache: Option<Arc<SoundFont>>,
@@ -187,7 +190,7 @@ pub(crate) struct RophSynthApp {
 }
 
 impl RophSynthApp {
-    pub(crate) fn new() -> Result<Self, String> {
+    pub(crate) fn new(single_instance_rx: Receiver<SingleInstanceMsg>) -> Result<Self, String> {
         let config = AppConfig::load();
         let shared = Arc::new(SharedMixerState::new(&config));
         let (audio_tx, audio_rx) = unbounded::<AudioCmd>();
@@ -219,6 +222,7 @@ impl RophSynthApp {
             cc7_val: [100; NUM_CHANNELS],
             cc11_val: [127; NUM_CHANNELS],
             synth_gain: config.synth_gain.clamp(0.05, 2.0),
+            synth_interpolation: config.synth_interpolation.to_rsynth(),
             active_notes: [[false; 128]; NUM_CHANNELS],
             rabit_active_notes: [[false; 128]; NUM_CHANNELS],
             audition_notes: [false; 128],
@@ -352,6 +356,7 @@ impl RophSynthApp {
             channel_locked_preset: [None; NUM_CHANNELS],
             sf_load_tx,
             sf_load_rx,
+            single_instance_rx,
             sf_next_request_id: 1,
             sf_active_global_req: None,
             sf_active_channel_req: [None; NUM_CHANNELS],
@@ -429,71 +434,15 @@ impl RophSynthApp {
         app.refresh_midi_ports(true);
 
         // Handle command-line file arguments ("Open with -> rSynth")
-        let mut cli_session: Option<PathBuf> = None;
-        let mut cli_sf2: Option<PathBuf> = None;
-        let mut cli_midi_paths: Vec<PathBuf> = Vec::new();
-        for arg in std::env::args_os().skip(1) {
-            let p = PathBuf::from(arg);
-            if !p.is_file() {
-                continue;
-            }
-            let fname_lower = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let ext_lower = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if matches!(ext_lower.as_str(), "sf2" | "sf3") {
-                cli_sf2 = Some(p);
-            } else if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
-                cli_midi_paths.push(p);
-            } else if ext_lower == "json"
-                && !fname_lower.ends_with(".reverb.json")
-                && !fname_lower.ends_with(".eq.json")
-                && !fname_lower.ends_with(".vst.json")
-                && cli_session.is_none()
-            {
-                if let Ok(txt) = fs::read_to_string(&p) {
-                    if serde_json::from_str::<MixerSessionData>(&txt).is_ok() {
-                        cli_session = Some(p);
-                    }
-                }
-            }
-        }
-
-        let mut handled_cli_file = false;
-        if let Some(sess_path) = cli_session.clone() {
-            app.load_session_from_path(sess_path);
-            handled_cli_file = true;
-        }
-        if let Some(sf2_path) = cli_sf2.clone() {
-            app.load_global_sf2_from_path(sf2_path);
-            handled_cli_file = true;
-        } else if app.config.always_load_generaluser_gs
-            && app.global_sf2.is_none()
-            && app.sf_active_global_req.is_none()
-        {
-            app.load_embedded_generaluser_global();
-        }
-        if !cli_midi_paths.is_empty() {
-            app.active_tab = ActiveTab::MidiPlayer;
-            app.add_midi_files_to_playlist(cli_midi_paths, true);
-            handled_cli_file = true;
-        }
+        let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let (handled_cli_file, cli_loaded_sf2_or_session) =
+            app.open_paths_from_cli(cli_paths, true);
         if handled_cli_file {
             app.prompt_resume_last_session = None;
         }
 
         if !app.config.firstrun {
-            if app.config.always_load_generaluser_gs
-                || cli_sf2.is_some()
-                || cli_session.is_some()
-            {
+            if app.config.always_load_generaluser_gs || cli_loaded_sf2_or_session {
                 app.config.firstrun = true;
                 app.config.save();
             } else {
@@ -2409,12 +2358,99 @@ impl RophSynthApp {
             })
             .clone()
     }
+    pub(crate) fn open_paths_from_cli(
+        &mut self,
+        paths: Vec<PathBuf>,
+        allow_default_generaluser: bool,
+    ) -> (bool, bool) {
+        let mut cli_session: Option<PathBuf> = None;
+        let mut cli_sf2: Option<PathBuf> = None;
+        let mut cli_midi_paths: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if !p.is_file() {
+                continue;
+            }
+            let fname_lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let ext_lower = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if matches!(ext_lower.as_str(), "sf2" | "sf3") {
+                cli_sf2 = Some(p);
+            } else if matches!(ext_lower.as_str(), "mid" | "midi" | "tbt") {
+                cli_midi_paths.push(p);
+            } else if ext_lower == "json"
+                && !fname_lower.ends_with(".reverb.json")
+                && !fname_lower.ends_with(".eq.json")
+                && !fname_lower.ends_with(".vst.json")
+                && cli_session.is_none()
+            {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    if serde_json::from_str::<MixerSessionData>(&txt).is_ok() {
+                        cli_session = Some(p);
+                    }
+                }
+            }
+        }
+
+        let loaded_sf2_or_session = cli_sf2.is_some() || cli_session.is_some();
+        let mut handled_cli_file = false;
+        if let Some(sess_path) = cli_session {
+            self.load_session_from_path(sess_path);
+            handled_cli_file = true;
+        }
+        if let Some(sf2_path) = cli_sf2 {
+            self.load_global_sf2_from_path(sf2_path);
+            handled_cli_file = true;
+        } else if allow_default_generaluser
+            && self.config.always_load_generaluser_gs
+            && self.global_sf2.is_none()
+            && self.sf_active_global_req.is_none()
+        {
+            self.load_embedded_generaluser_global();
+        }
+        if !cli_midi_paths.is_empty() {
+            self.active_tab = ActiveTab::MidiPlayer;
+            self.add_midi_files_to_playlist(cli_midi_paths, true);
+            handled_cli_file = true;
+        }
+        (handled_cli_file, loaded_sf2_or_session)
+    }
+
+    pub(crate) fn poll_single_instance_messages(&mut self, ctx: &egui::Context) {
+        let mut focus_requested = false;
+        while let Ok(msg) = self.single_instance_rx.try_recv() {
+            match msg {
+                SingleInstanceMsg::Focus => {
+                    focus_requested = true;
+                }
+                SingleInstanceMsg::OpenFiles(paths) => {
+                    focus_requested = true;
+                    let (handled, _) = self.open_paths_from_cli(paths, false);
+                    if handled {
+                        self.prompt_resume_last_session = None;
+                    }
+                }
+            }
+        }
+        if focus_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
 }
 
 impl eframe::App for RophSynthApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.vst_gui_manager.pump_idle();
         self.poll_sf_loads();
+        self.poll_single_instance_messages(ctx);
 
         // Check if the MIDI File Sequencer reached the end of the current song
         let finish_count = self
@@ -2564,6 +2600,12 @@ fn main() {
     install_panic_hook();
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let Some(single_instance) = acquire_single_instance_or_forward(&raw_args) else {
+        return;
+    };
+    let single_instance_rx = single_instance.rx().clone();
+    let single_instance_ctx_slot = single_instance.ctx_slot();
+
     let force_wgpu = raw_args
         .iter()
         .any(|a| a == "--wgpu" || a == "--wgpu-fallback");
@@ -2605,8 +2647,11 @@ fn main() {
     let run_res = eframe::run_native(
         &app_title,
         native_options,
-        Box::new(|cc| {
-            match RophSynthApp::new() {
+        Box::new(move |cc| {
+            if let Ok(mut slot) = single_instance_ctx_slot.lock() {
+                *slot = Some(cc.egui_ctx.clone());
+            }
+            match RophSynthApp::new(single_instance_rx) {
                 Ok(app) => {
                     app.apply_active_theme(&cc.egui_ctx);
                     Ok(Box::new(app))
@@ -2618,6 +2663,9 @@ fn main() {
             }
         }),
     );
+
+    // Release mutex/socket before potentially re-execing with --wgpu-fallback.
+    drop(single_instance);
 
     if let Err(e) = run_res {
         if !use_wgpu && !force_glow && !fallback_attempted {
